@@ -43,9 +43,18 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
 #    define UI_LINUX_HAS_WGPU 1
 #  endif
-#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
-      __has_include(<hb.h>) && __has_include(<hb-ft.h>)
-#    define UI_LINUX_HAS_TEXT 1
+// HarfBuzz headers sit in a harfbuzz/ directory that pkg-config puts on the include path; Nixpkgs
+// puts only its parent there.
+#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>)
+#    if __has_include(<hb.h>) && __has_include(<hb-ft.h>)
+#      define UI_LINUX_HAS_TEXT 1
+#      define UI_LINUX_HB_H <hb.h>
+#      define UI_LINUX_HB_FT_H <hb-ft.h>
+#    elif __has_include(<harfbuzz/hb.h>) && __has_include(<harfbuzz/hb-ft.h>)
+#      define UI_LINUX_HAS_TEXT 1
+#      define UI_LINUX_HB_H <harfbuzz/hb.h>
+#      define UI_LINUX_HB_FT_H <harfbuzz/hb-ft.h>
+#    endif
 #  endif
 #endif
 #ifndef UI_LINUX_HAS_SHELL

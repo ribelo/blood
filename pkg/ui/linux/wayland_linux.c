@@ -1080,6 +1080,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     int32_t init_rate = s->rep_rate, init_delay = s->rep_delay_ms;
     s->wl_dpy = wl_display_connect(NULL);
     if (!s->wl_dpy) return false;
+    s->display_connected = true;
     (void)wl_clip_acquire(s);
     s->wl_reg = wl_display_get_registry(s->wl_dpy);
     if (!s->wl_reg) goto fail;
@@ -1143,7 +1144,10 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     ui_linux_wayland_gpu_dims(s, es, &gw, &gh, &es);
     UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
     s->gpu = ui_gpu_create(&sd, gw, gh, es);
-    if (!s->gpu) goto fail;
+    if (!s->gpu) {
+        s->renderer_failed = true;
+        goto fail;
+    }
     s->kind = UI_SURFACE_WAYLAND;
     // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
     // Re-check without eagerly configuring the swapchain when (gw, gh, es) did not change.

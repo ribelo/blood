@@ -780,6 +780,14 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
     return blood_linux_open_kind(w, h, title, title_len, 0);
 }
 
+// Why neither open_wayland nor open_x11 gave a window.
+static const char *open_failure(const LinuxShell *s) {
+    if (!s->display_connected) return "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n";
+    if (!s->renderer_failed) return "ui linux: connected to the display, but could not create a window on it\n";
+    return "ui linux: connected to the display, but the renderer did not start; it needs a Vulkan driver "
+           "and a sans-serif font Fontconfig can find\n";
+}
+
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
@@ -788,6 +796,11 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
           "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
           "(see pkg/ui/README.md).\n", stderr);
+    errno = ENOSYS;
+    return 0;
+#elif !UI_LINUX_HAS_TEXT
+    fputs("ui linux: built without text support; rebuild with the Fontconfig, FreeType and HarfBuzz "
+          "headers on the include path (see pkg/ui/README.md).\n", stderr);
     errno = ENOSYS;
     return 0;
 #endif
@@ -854,7 +867,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
-        if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
+        if (!ok) fputs(open_failure(s), stderr);
     }
     if (!ok) {
         destroy_shell(s, false);

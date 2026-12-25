@@ -115,6 +115,9 @@ typedef struct LinuxShell {
     bool          no_key;
     bool          ignores_mouse;
     bool          activating;
+    // How far opening a window got, for the message when it fails.
+    bool          display_connected;
+    bool          renderer_failed;
     uint64_t      next_tick_ns;
     char          title[256];
 

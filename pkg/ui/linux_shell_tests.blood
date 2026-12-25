@@ -243,6 +243,164 @@ int main(void) {
     }
 }
 
+test "ui_linux.h finds HarfBuzz as <harfbuzz/hb.h> when only the parent directory is on the include path" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_linux_hb_nested")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        for dir in ["fontconfig", "harfbuzz"] { std.sys.Fs.make_dir_all(td.join(dir)?)? }
+        for header in ["fontconfig/fontconfig.h", "ft2build.h"] { std.sys.write_text(td.join(header)?, "")? }
+        std.sys.write_text(td.join("harfbuzz/hb.h")?, "#define NESTED_HB 1\n")?
+        std.sys.write_text(td.join("harfbuzz/hb-ft.h")?, "#define NESTED_HB_FT 1\n")?
+        let src = td.join("nested.c")?
+        std.sys.write_text(src, r#"#include "pkg/ui/linux/ui_linux.h"
+_Static_assert(UI_LINUX_HAS_TEXT == 1, "text support");
+#include UI_LINUX_HB_H
+#include UI_LINUX_HB_FT_H
+_Static_assert(NESTED_HB == 1 && NESTED_HB_FT == 1, "nested headers");
+"#)?
+        let built = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-I${td.path()}", "-c", src, "-o", td.join("nested.o")?])?
+        assert_built(built)
+    }
+}
+
+test "a Linux shell built without text support reports how to rebuild before trying a display" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let flags = match pkg_flags("--cflags")? { .Some(value) => value, .None => return }
+        let td = std.r#test.TempDir.with_prefix("ui_linux_no_text")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = td.join("open.c")?
+        let bin = td.join("open")?
+        std.sys.write_text(src, r#"#define _POSIX_C_SOURCE 200809L
+#define UI_LINUX_HAS_WGPU 1
+#include "pkg/ui/linux/ui_linux.h"
+#undef UI_LINUX_HAS_TEXT
+#define UI_LINUX_HAS_TEXT 0
+#include "pkg/ui/linux/shell_linux.c"
+int main(void) {
+    errno = 0;
+    return blood_linux_open(1, 1, NULL, 0) != 0 || errno != ENOSYS;
+}
+"#)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-I.", "-ffunction-sections", "-Wl,--gc-sections"]
+        for f in flags { argv.push(f.clone()) }
+        for a in [src, "-o", bin.clone()] { argv.push(a.clone()) }
+        assert_built(run(argv)?)
+        let ran = run([bin])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        assert ran.stderr.contains("HarfBuzz") && !ran.stderr.contains("WAYLAND_DISPLAY")
+    }
+}
+
+test "a failed Linux open blames the display only when none answered" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // A thread answers over a socket pair as a compositor, with no globals or with enough to
+        // configure one toplevel; the renderer never starts.
+        let probe = r##"#define UI_LINUX_HAS_WGPU 1
+#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+static int gpu_tries;
+UiGpu *ui_gpu_create(const UiSurface *, uint32_t, uint32_t, float) { gpu_tries++; return NULL; }
+void ui_gpu_destroy(UiGpu *) {}
+void ui_gpu_enable_transparency(UiGpu *) {}
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_save_png(UiGpu *, const char *) { return true; }
+void ui_gpu_set_theme(UiGpu *, bool) {}
+
+typedef struct { int fd; bool globals; } Peer;
+
+// Every event sent here is its interface's first, opcode 0.
+static void event(int fd, uint32_t id, const uint32_t *args, uint32_t n) {
+    uint32_t msg[16] = { id, ((2u + n) * 4u) << 16 };
+    assert(n <= 14u);
+    memcpy(msg + 2, args, n * 4u);
+    assert(write(fd, msg, (2u + n) * 4u) == (ssize_t)((2u + n) * 4u));
+}
+
+static void global(int fd, uint32_t registry, uint32_t name, const char *iface) {
+    uint32_t args[14] = { name, (uint32_t)strlen(iface) + 1u };
+    memcpy(args + 2, iface, args[1]);
+    uint32_t end = 2u + (args[1] + 3u) / 4u;
+    args[end] = 1u;
+    event(fd, registry, args, end + 1u);
+}
+
+static void *compositor(void *arg) {
+    const Peer *p = arg;
+    uint32_t registry = 0, comp = 0, base = 0, surface = 0, xdg = 0;
+    bool configured = false;
+    uint32_t head[2], a[64];
+    while (recv(p->fd, head, sizeof(head), MSG_WAITALL) == (ssize_t)sizeof(head)) {
+        uint32_t id = head[0], op = head[1] & 0xffffu, size = (head[1] >> 16) - 8u;
+        assert(size <= sizeof(a));
+        if (size > 0u && recv(p->fd, a, size, MSG_WAITALL) != (ssize_t)size) break;
+        if (id == 1u && op == WL_DISPLAY_SYNC) {
+            event(p->fd, a[0], (uint32_t[]){ 0 }, 1);
+        } else if (id == 1u && op == WL_DISPLAY_GET_REGISTRY) {
+            registry = a[0];
+            if (p->globals) {
+                global(p->fd, registry, 1, "wl_compositor");
+                global(p->fd, registry, 2, "xdg_wm_base");
+            }
+        } else if (id == registry && op == WL_REGISTRY_BIND) {
+            *(a[0] == 1u ? &comp : &base) = a[size / 4u - 1u];
+        } else if (id == comp && op == WL_COMPOSITOR_CREATE_SURFACE) {
+            surface = a[0];
+        } else if (id == base && op == XDG_WM_BASE_GET_XDG_SURFACE) {
+            xdg = a[0];
+        } else if (id == surface && op == WL_SURFACE_COMMIT && xdg && !configured) {
+            configured = true;
+            event(p->fd, xdg, (uint32_t[]){ 1 }, 1);
+        }
+    }
+    close(p->fd);
+    return NULL;
+}
+
+static void open_on(bool globals) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    char fd[16];
+    snprintf(fd, sizeof(fd), "%d", sv[0]);
+    assert(setenv("WAYLAND_DISPLAY", "probe", 1) == 0 && setenv("WAYLAND_SOCKET", fd, 1) == 0);
+    Peer peer = { sv[1], globals };
+    pthread_t t;
+    assert(pthread_create(&t, NULL, compositor, &peer) == 0);
+    assert(blood_linux_open(64, 64, NULL, 0) == 0uLL);
+    assert(pthread_join(t, NULL) == 0);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2 && unsetenv("DISPLAY") == 0);
+    if (!strcmp(argv[1], "none")) {
+        assert(setenv("WAYLAND_DISPLAY", "/nonexistent/wayland", 1) == 0);
+        assert(blood_linux_open(64, 64, NULL, 0) == 0uLL && gpu_tries == 0);
+    } else if (!strcmp(argv[1], "window")) {
+        open_on(false);
+        assert(gpu_tries == 0);
+    } else {
+        open_on(true);
+        assert(gpu_tries == 1);
+    }
+    return 0;
+}
+"##
+        let td = std.r#test.TempDir.with_prefix("ui_linux_open_failure")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let .Some(bin) = build_wayland_probe(td, probe)? else { return }
+        for (how, want) in [("none", "no Wayland (WAYLAND_DISPLAY)"), ("window", "could not create a window"), ("renderer", "the renderer did not start")] {
+            let ran = run([bin.clone(), how.clone()])?
+            assert ran.status is std.sys.Exit.Code { code: 0 }
+            assert ran.stderr.contains(want)
+            assert ran.stderr.contains("WAYLAND_DISPLAY") == (how == "none")
+        }
+    }
+}
+
 test "the headless Linux host renders fonts, an uploaded image and moving strokes through real Vulkan into a checked PNG" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -639,10 +797,18 @@ int main(void) {
 }
 
 priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cflags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return true }
-    let libs = match pkg_flags("--libs")? { Option.Some { value } => value, Option.None => return true }
     let td = std.r#test.TempDir.with_prefix("ui_linux_wayland")?
     defer std.r#test.TempDir.close_quiet(move td)
+    let .Some(bin) = build_wayland_probe(td, probe)? else { return true }
+    let ran = run([bin])?
+    ran.status is std.sys.Exit.Code { code: 0 }
+}
+
+/// The binary of a C probe that includes `shell_linux.c`, built in `td`, or none where the desktop
+/// libraries are missing.
+priv fn build_wayland_probe(td: std.r#test.TempDir, probe: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(cflags) = pkg_flags("--cflags")? else { return .None }
+    let .Some(libs) = pkg_flags("--libs")? else { return .None }
     let cpath: str = td.join("wayland.c")?
     let bpath: str = td.join("wayland.bin")?
     // No probe links the GPU, so every one needs its limit.
@@ -654,10 +820,8 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     ] { argv.push(a.clone()) }
     for f in libs { argv.push(f.clone()) }
     for a in ["-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
-    let built = run(argv)?
-    if !(built.status is std.sys.Exit.Code { code: 0 }) { return false }
-    let ran = run([bpath])?
-    ran.status is std.sys.Exit.Code { code: 0 }
+    assert_built(run(argv)?)
+    .Some(bpath)
 }
 
 test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {

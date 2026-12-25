@@ -1163,6 +1163,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
     if (!s->xcb || xcb_connection_has_error(s->xcb)) return false;
+    s->display_connected = true;
     s->scale = 1.0f;
     const xcb_setup_t *setup = xcb_get_setup(s->xcb);
     if (!setup) return false;
@@ -1248,6 +1249,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
     s->kind = UI_SURFACE_XCB;
+    if (!s->gpu) s->renderer_failed = true;
     return s->gpu != NULL;
 }
 

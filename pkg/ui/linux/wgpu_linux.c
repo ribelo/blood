@@ -11,11 +11,8 @@
 // include path (every real desktop Linux build), unless -DUI_LINUX_MEASURE_DIRECT_HB=0 is set.
 // When -DUI_LINUX_HAS_TEXT=1 is forced without those headers (e.g. headerless ui_text_shape mock
 // unit tests), or when -DUI_LINUX_MEASURE_DIRECT_HB=0 is defined, the fallback path below is used.
-#if !defined(UI_LINUX_MEASURE_DIRECT_HB) && UI_LINUX_HAS_TEXT && defined(__has_include)
-#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
-      __has_include(<hb.h>) && __has_include(<hb-ft.h>)
-#    define UI_LINUX_MEASURE_DIRECT_HB 1
-#  endif
+#if !defined(UI_LINUX_MEASURE_DIRECT_HB) && UI_LINUX_HAS_TEXT && defined(UI_LINUX_HB_H)
+#  define UI_LINUX_MEASURE_DIRECT_HB 1
 #endif
 #ifndef UI_LINUX_MEASURE_DIRECT_HB
 #  define UI_LINUX_MEASURE_DIRECT_HB 0
@@ -2205,8 +2202,8 @@ UI_LINUX_DEP_LIB("freetype");
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
-#include <hb.h>
-#include <hb-ft.h>
+#include UI_LINUX_HB_H
+#include UI_LINUX_HB_FT_H
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u

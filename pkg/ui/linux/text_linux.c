@@ -20,8 +20,8 @@ UI_LINUX_DEP_LIB("freetype");
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
-#include <hb.h>
-#include <hb-ft.h>
+#include UI_LINUX_HB_H
+#include UI_LINUX_HB_FT_H
 
 #define FONT_CACHE   96u
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
