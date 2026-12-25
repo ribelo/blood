@@ -734,9 +734,12 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->pending_fixed = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN || *st == XDG_TOPLEVEL_STATE_MAXIMIZED
+            || (*st >= XDG_TOPLEVEL_STATE_TILED_LEFT && *st <= XDG_TOPLEVEL_STATE_TILED_BOTTOM)) s->pending_fixed = true;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
@@ -750,6 +753,13 @@ static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
     return pt < 1L ? 1u : (pt > 16384L ? 16384u : (uint32_t)pt);
 }
 
+// A floating window can be told the size of its own last buffer, a rounding away from the size it
+// holds. Taking that would let the window creep with each zoom.
+static void hold_named_size(uint32_t *held, int32_t named, bool fixed) {
+    int32_t off = named - (int32_t)*held;
+    if (fixed || *held == 0u || off < -2 || off > 2) *held = (uint32_t)named;
+}
+
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
     xdg_surface_ack_configure(xs, ser);
@@ -757,6 +767,8 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
+        hold_named_size(&s->wl_held_w, s->pending_w, s->pending_fixed);
+        hold_named_size(&s->wl_held_h, s->pending_h, s->pending_fixed);
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
     }
 }
@@ -860,6 +872,8 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
     zwlr_layer_surface_v1_ack_configure(surface, serial);
     s->configured = true;
     // Each zero dimension independently leaves the size up to the client.
+    s->wl_held_w = width;
+    s->wl_held_h = height;
     set_size(s, width ? wayland_points(s, width) : s->w_pt,
                 height ? wayland_points(s, height) : s->h_pt);
 }
@@ -886,6 +900,27 @@ static void layer_size(LinuxShell *s, WaylandRegistry *reg, bool initial) {
     zwlr_layer_surface_v1_set_size(reg->surface, w, h);
     reg->requested_w = w;
     reg->requested_h = h;
+}
+
+static uint32_t wayland_zoom_axis(const LinuxShell *s, uint32_t *held, uint32_t pt, float old_scale) {
+    if (*held == 0u) *held = (uint32_t)lroundf((float)pt * old_scale);
+    return wayland_points(s, *held);
+}
+
+// Refits the content after ui_scale changed from old_scale. A document window zooms in place, as on
+// macOS: the compositor may have fixed its size. A panel grows with its content, except along an
+// axis the compositor stretches between two edges.
+UI_LINUX_INTERNAL void wayland_zoom(LinuxShell *s, float old_scale) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND) return;
+    const WaylandRegistry *reg = wayland_registry(s);
+    bool layer = reg && reg->surface;
+    if (s->is_panel && !layer) return;
+    uint32_t horizontal = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    uint32_t vertical = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+    uint32_t w = s->w_pt, h = s->h_pt;
+    if (!layer || (reg->request.anchors & horizontal) == horizontal) w = wayland_zoom_axis(s, &s->wl_held_w, w, old_scale);
+    if (!layer || (reg->request.anchors & vertical) == vertical) h = wayland_zoom_axis(s, &s->wl_held_h, h, old_scale);
+    set_size(s, w, h);
 }
 
 static void layer_apply(LinuxShell *s, WaylandRegistry *reg) {
@@ -1000,6 +1035,7 @@ static void destroy_toplevel(LinuxShell *s) {
     s->pending_w = 0;
     s->pending_h = 0;
     s->pending_full = false;
+    s->pending_fixed = false;
     s->acked_full = false;
 }
 

@@ -2062,6 +2062,7 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (h_pt > 16384u) h_pt = 16384u;
     s->w_pt = w_pt;
     s->h_pt = h_pt;
+    s->wl_held_w = s->wl_held_h = 0u;
     configure_x11_window_size(s);
     resize_gpu_for_shell(s);
     pthread_mutex_lock(&s->mu);
@@ -2077,8 +2078,8 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     uint32_t min_w_u = s->min_w_pt > 0.0f ? (uint32_t)ceilf(s->min_w_pt) : 0u;
     uint32_t min_h_u = s->min_h_pt > 0.0f ? (uint32_t)ceilf(s->min_h_pt) : 0u;
     if (min_w_u > s->w_pt || min_h_u > s->h_pt) {
-        if (min_w_u > s->w_pt) s->w_pt = min_w_u;
-        if (min_h_u > s->h_pt) s->h_pt = min_h_u;
+        if (min_w_u > s->w_pt) { s->w_pt = min_w_u; s->wl_held_w = 0u; }
+        if (min_h_u > s->h_pt) { s->h_pt = min_h_u; s->wl_held_h = 0u; }
         configure_x11_window_size(s);
         resize_gpu_for_shell(s);
         pthread_mutex_lock(&s->mu);
@@ -2243,11 +2244,13 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     if (scale_milli < 750uLL) scale_milli = 750uLL;
     if (scale_milli > 1600uLL) scale_milli = 1600uLL;
     float next_ui = (float)scale_milli / 1000.0f;
-    if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
+    float old_ui = ui_scale_of(s);
+    if (fabsf(next_ui - old_ui) < 0.0005f) return 1u;
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
     sync_x11_min_size(s);
     configure_x11_window_size(s);
+    wayland_zoom(s, old_ui);
     resize_gpu_for_shell(s);
     return 1u;
 }

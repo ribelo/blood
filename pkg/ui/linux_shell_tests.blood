@@ -4972,6 +4972,137 @@ int main(void) {
     }
 }
 
+test "a zoomed Wayland window keeps the size the compositor gave it and tells its new logical size, while a panel grows" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .w_pt = 401u, .h_pt = 301u, .scale = 1.0f, .ui_scale = 1.0f, .wake_fds = { -1, -1 } };
+static WaylandRegistry registry = { .shell = &s };
+static uint64_t host;
+static uint32_t gpu_w, gpu_h;
+void ui_gpu_resize(UiGpu *, uint32_t w, uint32_t h, float scale) {
+    gpu_w = (uint32_t)lroundf((float)w * scale);
+    gpu_h = (uint32_t)lroundf((float)h * scale);
+}
+
+static void configure(int32_t w, int32_t h, uint32_t state) {
+    struct wl_array states = { .size = state ? sizeof(state) : 0u, .alloc = sizeof(state), .data = &state };
+    top_l.configure(&s, s.xdg_top, w, h, &states);
+    surf_l.configure(&s, s.xdg_surf, 1u);
+}
+
+static void zoom(uint64_t milli) { assert(blood_ui_set_ui_scale(host, milli) == 1u); }
+
+// The last resize told names this logical size, and the buffer this surface size.
+static void sized(uint32_t w, uint32_t h, uint32_t surface_w, uint32_t surface_h) {
+    assert(s.w_pt == w && s.h_pt == h && gpu_w == surface_w && gpu_h == surface_h);
+    assert(s.head != s.tail);
+    HostEvent ev = s.inbox[(s.tail + INBOX_CAP - 1u) % INBOX_CAP];
+    assert(ev.kind == EV_RESIZE && ev.a == (int32_t)(w * 16u) && ev.b == (int32_t)(h * 16u));
+    s.head = s.tail;
+}
+static void grew(uint32_t surface_w, uint32_t surface_h) {
+    assert(gpu_w == surface_w && gpu_h == surface_h && s.head == s.tail);
+}
+
+int main(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pthread_mutex_init(&s.mu, NULL);
+    ui_shell_core_init(&s.core, true);
+    s.gpu = (UiGpu *)&s;
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    s.wl_reg = wl_display_get_registry(s.wl_dpy);
+    assert(wl_registry_add_listener(s.wl_reg, &reg_l, &registry) == 0);
+    s.wl_comp = wl_registry_bind(s.wl_reg, 1, &wl_compositor_interface, 4);
+    s.wl_comp_ver = 4u;
+    s.wl_buffer_scale = 1;
+    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
+    s.xdg_base = wl_registry_bind(s.wl_reg, 2, &xdg_wm_base_interface, 2);
+    s.xdg_surf = xdg_wm_base_get_xdg_surface(s.xdg_base, s.wl_surf);
+    s.xdg_top = xdg_surface_get_toplevel(s.xdg_surf);
+    host = ui_host_table_alloc(&g_shells, &s);
+
+    // The compositor left the size to the window: it still zooms in place, and back exactly.
+    zoom(1500);
+    sized(267, 201, 401, 302);
+    zoom(1000);
+    sized(401, 301, 401, 301);
+
+    // A tile keeps its size at every zoom.
+    configure(1280, 720, XDG_TOPLEVEL_STATE_TILED_LEFT);
+    sized(1280, 720, 1280, 720);
+    zoom(1500);
+    sized(853, 480, 1280, 720);
+    zoom(750);
+    sized(1707, 960, 1280, 720);
+    zoom(1000);
+    sized(1280, 720, 1280, 720);
+
+    // A tile that changes by a pixel while zoomed is the size to come back to.
+    zoom(1500);
+    configure(1279, 721, XDG_TOPLEVEL_STATE_MAXIMIZED);
+    zoom(1000);
+    sized(1279, 721, 1279, 721);
+
+    // A floating window told the rounded size of its own buffer does not creep.
+    configure(401, 301, XDG_TOPLEVEL_STATE_ACTIVATED);
+    for (int i = 0; i < 4; i++) {
+        zoom(1500);
+        configure((int32_t)gpu_w, (int32_t)gpu_h, XDG_TOPLEVEL_STATE_ACTIVATED);
+        zoom(1250);
+        configure((int32_t)gpu_w, (int32_t)gpu_h, XDG_TOPLEVEL_STATE_ACTIVATED);
+    }
+    zoom(1000);
+    sized(401, 301, 401, 301);
+
+    // A size the app asks for since replaces the one held.
+    blood_ui_set_logical_size(host, 500, 350);
+    zoom(1250);
+    sized(400, 280, 500, 350);
+    assert(blood_ui_set_min_size(host, 480.0f, 0.0f) == 1u);
+    zoom(1000);
+    sized(600, 350, 600, 350);
+    assert(blood_ui_set_min_size(host, 0.0f, 0.0f) == 1u);
+
+    // A panel grows with its content.
+    s.is_panel = true;
+    zoom(1500);
+    grew(900, 525);
+    zoom(1000);
+    grew(600, 350);
+
+    // A layer surface does too, except along an axis stretched between two edges.
+    destroy_toplevel(&s);
+    registry.manager = wl_registry_bind(s.wl_reg, 3, &zwlr_layer_shell_v1_interface, 4);
+    registry.surface = zwlr_layer_shell_v1_get_layer_surface(registry.manager, s.wl_surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "bar");
+    registry.request.anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+    layer_l.configure(&s, registry.surface, 1u, 1280u, 32u);
+    sized(1280, 32, 1280, 32);
+    zoom(1500);
+    sized(853, 32, 1280, 48);
+    zoom(1000);
+    sized(1280, 32, 1280, 32);
+
+    zwlr_layer_surface_v1_destroy(registry.surface);
+    zwlr_layer_shell_v1_destroy(registry.manager);
+    xdg_wm_base_destroy(s.xdg_base);
+    wl_surface_destroy(s.wl_surf);
+    wl_compositor_destroy(s.wl_comp);
+    wl_registry_destroy(s.wl_reg);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Wayland display metrics swap scaled axes for quarter-turn transforms and reset on removal" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

@@ -181,7 +181,9 @@ typedef struct LinuxShell {
     bool                  frame_skipped;
     bool                  configured;
     int32_t               pending_w, pending_h;
+    uint32_t              wl_held_w, wl_held_h; // surface size a UI zoom keeps; 0 derives it from w_pt or h_pt
     bool                  pending_full;
+    bool                  pending_fixed; // tiled, maximized or fullscreen: the size is an order
     bool                  acked_full; // the last acked configure was fullscreen
     double                ptr_x, ptr_y;
     bool                  axis_fine;
@@ -316,6 +318,7 @@ UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const
 
 // Wayland backend (wayland_linux.c).
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
+UI_LINUX_INTERNAL void     wayland_zoom(LinuxShell *s, float old_scale);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
