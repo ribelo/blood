@@ -242,6 +242,140 @@ test "hit_at tests overlays before later base nodes and blocks clicks and wheels
     assert w.eph.scroll_of(ui.key("root").child("base_scroll")) == 25.0
 }
 
+@derive(Copy)
+priv enum EdgeCover { Bare, Dialog, Part, Strip }
+
+/// Base controls crossing the bottom edge of a 300x200 window, plus one entirely below it.
+priv struct EdgeApp {
+    cover: EdgeCover = .Bare
+    field: ui.TextField = ui.TextField { value: "" }
+    deleted: u64 = 0u64
+}
+
+priv enum EdgeMsg { Delete, Below, Ok, Close, Edit(ui.FieldChange), Cover(EdgeCover) }
+
+priv fn edge_edit(move change: ui.FieldChange) -> EdgeMsg { .Edit(move change) }
+
+priv fn edge_veil(mut v: ui.View<EdgeMsg>, w: f32) {
+    let st = v.style(ui.Style { overlay: true })
+    v.col("veil", ui.Box { style: st, w: .Fixed(w), h: .Fixed(200.0) }) { mut _v => }
+}
+
+priv fn edge_draw(s: EdgeApp, mut v: ui.View<EdgeMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fill, .Fixed(190.0))
+            v.row("line", ui.Box { h: .Fixed(40.0) }) { mut v =>
+                v.button_box("del", "Delete all", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), .Delete)
+                v.text_field("name", "Name", s.field, ui.FieldSpec {}, edge_edit)
+            }
+            v.spacer("gap", .Fill, .Fixed(40.0))
+            v.button_box("below", "Below", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), .Below)
+        }
+        match s.cover {
+            .Bare => ()
+            .Dialog => ui.kit.dialog(mut v, "d", true, "T", .Dark, EdgeMsg.Close) { mut v =>
+                v.button("ok", "OK", .Ok)
+            }
+            .Part => edge_veil(mut v, 60.0)
+            .Strip => edge_veil(mut v, 120.0)
+        }
+    }
+}
+
+priv fn edge_on(mut s: EdgeApp, move msg: EdgeMsg, move cmds: ui.Cmds<EdgeMsg>) -> ui.Cmds<EdgeMsg> {
+    match move msg {
+        .Delete => s.deleted += 1u64
+        .Edit(change) => { let _ = s.field.apply_change(change) }
+        .Cover(cover) => s.cover = cover
+        .Below | .Ok | .Close => ()
+    }
+    cmds
+}
+
+priv fn edge_id(name: str) -> ui.Id {
+    let page = ui.key("root").child("page")
+    if name == "below" { page.child(name) } else { page.child("line").child(name) }
+}
+
+/// Whether pressing Tab through one full cycle ever lands on `id`.
+priv fn edge_tab_reaches(mut w: ui.Scene<EdgeMsg>, mut app: EdgeApp, id: ui.Id) -> bool {
+    for _ in 0..6 {
+        w.input_with(mut app, .Key { key: .Tab }, edge_draw, edge_on)
+        if w.eph.focus == id { break true }
+    } else { false }
+}
+
+priv fn edge_scene(app: EdgeApp, mut sh: ui.FakeShell) -> ui.Scene<EdgeMsg> {
+    let w = ui.Scene.open<EdgeMsg>(64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, edge_draw)
+    w
+}
+
+test "a full-window modal blocks base buttons that cross or lie past the window edge" {
+    let sh = ui.FakeShell {}
+    let app = EdgeApp {}
+    let w = edge_scene(app, mut sh)
+    let del = edge_id("del")
+    let below = edge_id("below")
+    let ix = w.slab.shown.find(del) ?? 0u64
+    assert w.slab.shown.presented[ix] == ui.Rect.new(0.0, 190.0, 100.0, 40.0)
+    // Without a modal both stay reachable from the keyboard.
+    assert edge_tab_reaches(mut w, mut app, del) && edge_tab_reaches(mut w, mut app, below)
+
+    app.cover = .Dialog
+    let w = edge_scene(app, mut sh)
+    for _ in 0..6 {
+        w.input_with(mut app, .Key { key: .Tab }, edge_draw, edge_on)
+        assert w.eph.focus != del && w.eph.focus != below
+        w.input_with(mut app, .Key { key: .Enter }, edge_draw, edge_on)
+    }
+    w.input_with(mut app, .Focus { id: del }, edge_draw, edge_on)
+    assert w.eph.focus != del
+    w.input_with(mut app, .Activate { id: del }, edge_draw, edge_on)
+    assert app.deleted == 0u64
+    assert w.a11y.node(del) is .None && w.a11y.node(below) is .None
+}
+
+test "a full-window modal takes focus from a text field that crosses the window edge" {
+    let sh = ui.FakeShell {}
+    let app = EdgeApp {}
+    let w = edge_scene(app, mut sh)
+    let name = edge_id("name")
+    let at = w.slab.shown.presented[w.slab.shown.find(name) ?? 0u64]
+    assert at.y < 200.0 && at.y + at.h > 200.0
+    w.input_with(mut app, .Focus { id: name }, edge_draw, edge_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 97u32 } }, edge_draw, edge_on)
+    assert w.eph.focus == name && app.field.value == "a"
+
+    ui.dispatch_with(mut w, mut app, .Cover(.Dialog), edge_draw, edge_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, edge_draw)
+    w.input_with(mut app, .Key { key: .Char { ch: 98u32 } }, edge_draw, edge_on)
+    w.input_with(mut app, .Commit { text: "c" }, edge_draw, edge_on)
+    assert app.field.value == "a"
+    assert w.eph.focus.is_none() && w.eph.caret is .None
+}
+
+test "a partial overlay blocks an edge-crossing button only when its whole visible part is covered" {
+    let sh = ui.FakeShell {}
+    let del = edge_id("del")
+    let below = edge_id("below")
+    // 60 of 100 points covered: the button still works.
+    let app = EdgeApp { cover: .Part }
+    let w = edge_scene(app, mut sh)
+    assert edge_tab_reaches(mut w, mut app, del)
+    w.input_with(mut app, .Key { key: .Enter }, edge_draw, edge_on)
+    assert app.deleted == 1u64 && w.a11y.node(del) is .Some(_)
+
+    // Everything on screen is covered, though the button continues past the window edge.
+    // The overlay is not window-wide, so the control below the window is not behind it.
+    let app = EdgeApp { cover: .Strip }
+    let w = edge_scene(app, mut sh)
+    assert !edge_tab_reaches(mut w, mut app, del) && w.a11y.node(del) is .None
+    assert edge_tab_reaches(mut w, mut app, below)
+}
+
 @derive(Eq, Show, Copy)
 pub enum FocusMsg { A, Dis, GroupDis, Fade, ClippedBtn, C, Reveal }
 

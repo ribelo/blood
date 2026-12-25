@@ -728,11 +728,24 @@ priv fn is_clickable(decl: ui.engine.Decl, i: u64, k: ui.engine.Kind) -> bool {
         || (decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable_node(decl, i) || is_input_handler_node(decl, i))))
 }
 
-/// Point hits already stop at backdrops. Remove buttons hidden entirely behind
-/// one as well, so Tab, direct activation and host targets see the same scene.
+/// The part of `area` inside the window, or the whole window when `area` lies entirely outside it.
+/// A backdrop covers a control when it covers this: a control cut by the window edge counts by what
+/// is on screen, and one past the edge is hidden only behind a window-wide backdrop. The root node
+/// is always laid out at the window's size.
+@budget(max_heap_allocs: 0)
+priv fn window_area(s: Shown, area: ui.Rect) -> ui.Rect {
+    if s.laid.is_empty() { return area }
+    let window = s.laid[0]
+    if !finite_rect(window) || !(window.w > 0.0 && window.h > 0.0) { return area }
+    let vis = clip_to(window, area)
+    if vis.w > 0.0 && vis.h > 0.0 { vis } else { window }
+}
+
+/// Point hits already stop at backdrops. Remove buttons whose on-screen part is hidden entirely
+/// behind one as well, so Tab, direct activation and host targets see the same scene.
 /// Partly visible buttons remain usable. No extra pass without an overlay.
 @budget(max_heap_allocs: 0)
-priv fn remove_covered(mut hits: Vec<ui.engine.Hit>) {
+priv fn remove_covered(shown: Shown, mut hits: Vec<ui.engine.Hit>) {
     // One scan per backdrop, not per button. Clip to zero first so blocker
     // indices are stable, then compact once in declaration order.
     for i in 0..hits.len() {
@@ -740,9 +753,9 @@ priv fn remove_covered(mut hits: Vec<ui.engine.Hit>) {
         if !block.blocks { continue }
         for j in 0..hits.len() {
             let h = hits[j]
-            if h.kind is ui.engine.Kind.Button && (!h.overlay || i > j) && clip_to(block.at, h.at) == h.at {
-                hits[j].at = ui.engine.empty_clip()
-            }
+            if !(h.kind is ui.engine.Kind.Button) || (h.overlay && i <= j) { continue }
+            let vis = window_area(shown, h.at)
+            if clip_to(block.at, vis) == vis { hits[j].at = ui.engine.empty_clip() }
         }
     }
     let kept: u64 = 0
@@ -846,7 +859,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
         if paint && quad { out.quads.push(ui.engine.Quad { at, clip, state: shown.state[i], alpha }) }
         if paint && run { out.runs.push(ui.engine.Run { at, clip, text_at: decl.text_at[i], text_len: decl.text_len[i], alpha }) }
     }
-    if has_backdrop { remove_covered(mut out.hits) }
+    if has_backdrop { remove_covered(shown, mut out.hits) }
 }
 
 /// Whether declared node `k` is a modal backdrop candidate: an overlay container that blocks input.
@@ -869,22 +882,25 @@ fn modal_backdrop_cover(d: Decl, s: Shown, k: u64) -> Option<ui.Rect> {
 
 /// Effective screen footprint of node `i` for modal backdrop coverage: clips `area` to any
 /// enclosing `Scroll`/`List`/`clip_children` viewport (`s.clip[i]`), falling back to that
-/// viewport itself when `i` is an offscreen row inside a scroll/list.
+/// viewport itself when `i` is an offscreen row inside a scroll/list, then to the window
+/// (`window_area`).
 @budget(max_heap_allocs: 0)
 fn backdrop_area(s: Shown, i: u64, area: ui.Rect) -> ui.Rect {
     let clip = s.clip[i]
-    if is_no_clip(clip) { return area }
+    if is_no_clip(clip) { return window_area(s, area) }
     let vis = clip_to(clip, area)
-    if vis.w > 0.0 && vis.h > 0.0 { vis } else { clip }
+    if vis.w > 0.0 && vis.h > 0.0 { return window_area(s, vis) }
+    if clip.w > 0.0 && clip.h > 0.0 { window_area(s, clip) } else { clip }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn button_covered(d: Decl, s: Shown, i: u64, at: ui.Rect) -> bool {
     if !d.has_overlay { return false }
+    let vis = window_area(s, at)
     for k in 0..d.len() {
         if s.style[i].overlay && k <= i { continue }
         let .Some(cover) = modal_backdrop_cover(d, s, k) else { continue }
-        if clip_to(cover, at) == at { return true }
+        if clip_to(cover, vis) == vis { return true }
     }
     false
 }
