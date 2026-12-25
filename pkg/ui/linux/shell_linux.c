@@ -647,6 +647,20 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
 
+// The keysym a Ctrl or Super chord names: under Shift the key's unshifted one, so Ctrl+Shift+] is ']'.
+// A key whose unshifted symbol is not printable ASCII keeps the one Shift gave it.
+static xkb_keysym_t chord_keysym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
+    uint32_t mods = xkb_mods(st);
+    if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0 || (mods & MOD_SHIFT) == 0) return sym;
+    xkb_layout_index_t layout = xkb_state_key_get_layout(st, key);
+    // Level 1 is Shift alone; higher levels also hold AltGr, whose symbol the chord keeps.
+    if (layout == XKB_LAYOUT_INVALID || xkb_state_key_get_level(st, key, layout) != 1u) return sym;
+    const xkb_keysym_t *base = NULL;
+    if (xkb_keymap_key_get_syms_by_level(xkb_state_get_keymap(st), key, layout, 0u, &base) != 1 || !base) return sym;
+    uint32_t ch = xkb_keysym_to_utf32(base[0]);
+    return ch > 32u && ch < 127u ? base[0] : sym;
+}
+
 // Typed text: a character that is not text on the wire is dropped.
 static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
     if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
@@ -654,8 +668,9 @@ static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts) {
     }
 }
 
-// One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
-UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
+// One resolved keysym as a HostEvent: `chord_sym` names it in a Ctrl or Super chord, and `text_ch` is
+// its Unicode scalar for plain text, or 0.
+static void key_down_syms(LinuxShell *s, xkb_keysym_t sym, xkb_keysym_t chord_sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
     uint32_t mods = xkb_mods(s->xkb_st);
     uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
@@ -672,8 +687,8 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
-        uint32_t ch = xkb_keysym_to_utf32(sym);
+        // Chords name the key in lowercase, so Ctrl+K is 'k' with or without Shift.
+        uint32_t ch = xkb_keysym_to_utf32(chord_sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
     } else {
@@ -682,11 +697,16 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     }
 }
 
+// A keysym whose key is unknown, so a chord names it as it is.
+UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
+    key_down_syms(s, sym, sym, text_ch, is_repeat);
+}
+
 // One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_syms(s, sym, chord_keysym(s->xkb_st, key, sym), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {

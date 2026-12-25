@@ -2746,6 +2746,14 @@ static uint32_t xkb_state_key_get_utf32(struct xkb_state *st, uint32_t key) {
     (void)key;
     return st ? st->utf32 : 0u;
 }
+// The stub keymap has one level; the real one is judged by the Ctrl+Shift chord test.
+#define XKB_LAYOUT_INVALID UINT32_MAX
+typedef uint32_t xkb_layout_index_t;
+struct xkb_keymap;
+static xkb_layout_index_t xkb_state_key_get_layout(struct xkb_state *, uint32_t) { return 0u; }
+static uint32_t xkb_state_key_get_level(struct xkb_state *, uint32_t, xkb_layout_index_t) { return 0u; }
+static struct xkb_keymap *xkb_state_get_keymap(struct xkb_state *) { return NULL; }
+static int xkb_keymap_key_get_syms_by_level(struct xkb_keymap *, uint32_t, xkb_layout_index_t, uint32_t, const xkb_keysym_t **) { return 0; }
 static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return (uint32_t)sym; }
 static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
 static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ? 13 : 0; }
@@ -2805,6 +2813,12 @@ int main(void) {
     reset_events();
     key_down_repeat(&s, 45u, true);
     if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_PRIMARY | UI_MOD_REPEAT) || g_events[0].a != 'k') return 9;
+    reset_events();
+
+    // A keysym with no key code names the chord as it is.
+    st.mods = MOD_PRIMARY | MOD_SHIFT;
+    key_down_sym_repeat(&s, '}', '}', false);
+    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != (MOD_PRIMARY | MOD_SHIFT) || g_events[0].a != '}') return 16;
     reset_events();
 
     // Typed 'a' fresh vs repeat; key_down forwards is_repeat = false.
@@ -2897,6 +2911,78 @@ int main(void) {
         assert ran.stdout.contains("linux_repeat_classify=1")
     }
 }
+test "a Linux Ctrl or Super chord with Shift names the key's unshifted character, and Shift alone still types" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+enum { TWO = 11, Q = 24, BRACKET = 35, C = 54, SHIFT = 1, CTRL = 4, SUPER = 64, ALTGR = 128 };
+static LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void layout(const char *names) {
+    if (s.xkb_st) xkb_state_unref(s.xkb_st);
+    if (s.xkb_map) xkb_keymap_unref(s.xkb_map);
+    struct xkb_rule_names rn = { .rules = "evdev", .model = "pc105", .layout = names };
+    s.xkb_map = xkb_keymap_new_from_names(s.xkb_ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(s.xkb_map);
+    s.xkb_st = xkb_state_new(s.xkb_map);
+    assert(s.xkb_st);
+}
+static HostEvent press(uint32_t code, uint32_t held, uint32_t group) {
+    xkb_state_update_mask(s.xkb_st, held, 0, 0, 0, 0, group);
+    key_down(&s, code);
+    assert(s.head != s.tail);
+    HostEvent ev = s.inbox[s.head];
+    s.head = (s.head + 1u) % INBOX_CAP;
+    assert(s.head == s.tail);
+    return ev;
+}
+static void chord(uint32_t code, uint32_t held, uint32_t group, int32_t ch) {
+    HostEvent ev = press(code, held, group);
+    assert(ev.kind == EV_KEY && ev.mods == xkb_mods(s.xkb_st) && ev.a == ch);
+}
+static void typed(uint32_t code, uint32_t held, int32_t ch) {
+    HostEvent ev = press(code, held, 0);
+    assert(ev.kind == EV_TEXT && ev.b == ch);
+}
+
+int main(void) {
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s.xkb_ctx);
+    layout("us,de,ru");
+    chord(BRACKET, CTRL, 0, ']');
+    chord(BRACKET, CTRL | SHIFT, 0, ']');
+    chord(BRACKET, SUPER | SHIFT, 0, ']');
+    chord(TWO, CTRL | SHIFT, 0, '2');
+    chord(C, CTRL | SHIFT, 0, 'c');
+    typed(BRACKET, SHIFT, '}');
+    typed(C, SHIFT, 'C');
+    assert(press(Q, CTRL | SHIFT, 0).kind == EV_QUIT);
+
+    // The active layout decides. German AltGr+Q is '@', which Shift does not take back to 'q', and a
+    // Cyrillic key has no ASCII character under it, so it keeps the one Shift gave.
+    chord(BRACKET, CTRL | SHIFT, 1, '+');
+    chord(Q, SUPER | ALTGR, 1, '@');
+    chord(C, CTRL | SHIFT, 2, 0x421);
+
+    // Without a key code the keysym is all there is.
+    xkb_state_update_mask(s.xkb_st, CTRL | SHIFT, 0, 0, 0, 0, 0);
+    key_down_sym_repeat(&s, XKB_KEY_braceright, '}', false);
+    assert(s.inbox[s.head].kind == EV_KEY && s.inbox[s.head].a == '}');
+
+    xkb_state_unref(s.xkb_st);
+    xkb_keymap_unref(s.xkb_map);
+    xkb_context_unref(s.xkb_ctx);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux blood_ui_adopt rejects closing, dead, or live-poll shells without pre-commit mutation" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let sh_h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
