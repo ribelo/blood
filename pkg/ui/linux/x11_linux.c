@@ -646,7 +646,7 @@ static inline bool x11_parse_xkb_rules_names(
 // --- X11 keyboard mapping (xcb) ---
 _Static_assert(sizeof(xcb_keysym_t) == sizeof(uint32_t) && sizeof(xkb_keysym_t) == sizeof(uint32_t), "keysym must be 32-bit");
 
-// XKB 1.0 wire events (NewKeyboardNotify=0, MapNotify=1), using only core libxcb (no xcb-xkb dep).
+// XKB 1.0 wire events (NewKeyboardNotify=0, MapNotify=1, StateNotify=2), using only core libxcb (no xcb-xkb dep).
 typedef struct {
     uint8_t  response_type, xkb_type;
     uint16_t sequence;
@@ -664,8 +664,16 @@ typedef struct {
     uint8_t  min_key_code, max_key_code, first_type, n_types, first_key_sym, n_key_syms;
 } XkbMapNotifyWire;
 
-_Static_assert(sizeof(XkbNewKbdNotifyWire) <= 32u && sizeof(XkbMapNotifyWire) <= 32u, "xkb event fits 32B");
+typedef struct {
+    uint8_t  response_type, xkb_type;
+    uint16_t sequence;
+    uint32_t time;
+    uint8_t  device_id, mods, base_mods, latched_mods, locked_mods, group;
+} XkbStateNotifyWire;
+
+_Static_assert(sizeof(XkbNewKbdNotifyWire) <= 32u && sizeof(XkbMapNotifyWire) <= 32u && sizeof(XkbStateNotifyWire) <= 32u, "xkb event fits 32B");
 enum {
+    X11_XKB_MODIFIER_STATE_MASK = 0x0001u,
     X11_XKB_KEY_SYMS_MASK = 0x0002u,
     X11_XKB_MOD_MAP_MASK = 0x0004u,
     X11_XKB_NKN_KEYCODES_MASK = 0x0001u,
@@ -674,7 +682,8 @@ enum {
 
 // Negotiate XKB 1.0 on this connection so KeyPress.state carries real group bits [14:13] instead
 // of core compatibility modifiers, then select NewKeyboardNotify + MapNotify (KeySyms | ModMap)
-// because Xorg suppresses core MappingNotify for layout changes on XKB-aware clients.
+// because Xorg suppresses core MappingNotify for layout changes on XKB-aware clients, and
+// StateNotify because a core key event carries the modifiers held before it, never the change.
 static void x11_init_xkb_ext(LinuxShell *s) {
     static xcb_extension_t xkb_ext = { "XKEYBOARD", 0 };
     if (!s || !s->xcb) return;
@@ -702,12 +711,12 @@ static void x11_init_xkb_ext(LinuxShell *s) {
     if (!sterr && strep && strep[0] == 1u) s->x11_xkb_core_dev = strep[1];
     free(strep);
     free(sterr);
-    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1); affectMap/map: KeySyms(1<<1) | ModifierMap(1<<2).
+    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1) | StateNotify(1<<2); affectMap/map: KeySyms(1<<1) | ModifierMap(1<<2).
     uint16_t map_mask = (uint16_t)(X11_XKB_KEY_SYMS_MASK | X11_XKB_MOD_MAP_MASK);
-    struct { uint8_t major, minor; uint16_t len, dev, affect_which, clear, select_all, affect_map, map; } sel_req = {
-        qr->major_opcode, 1u, 4u, 0x0100u, 3u, 0u, 1u, map_mask, map_mask
+    struct { uint8_t major, minor; uint16_t len, dev, affect_which, clear, select_all, affect_map, map, affect_state, state; } sel_req = {
+        qr->major_opcode, 1u, 5u, 0x0100u, 7u, 0u, 1u, map_mask, map_mask, X11_XKB_MODIFIER_STATE_MASK, X11_XKB_MODIFIER_STATE_MASK
     };
-    _Static_assert(sizeof(sel_req) == 16u, "XkbSelectEvents size");
+    _Static_assert(sizeof(sel_req) == 20u, "XkbSelectEvents size");
     const xcb_protocol_request_t smeta = { .count = 1u, .ext = &xkb_ext, .opcode = 1u, .isvoid = 1u };
     struct iovec sp[3] = { { 0 }, { 0 }, { &sel_req, sizeof(sel_req) } };
     xcb_void_cookie_t sc = { xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &sp[2], &smeta) };
@@ -724,7 +733,11 @@ static uint8_t x11_xkb_mod_bit(struct xkb_keymap *map, const char *name) {
 
 static void x11_install_xkb_map(LinuxShell *s, struct xkb_keymap *map, struct xkb_state *nst) {
     compose_reset(s);
-    if (s->xkb_st) xkb_state_unref(s->xkb_st);
+    if (s->xkb_st) {
+        // Modifiers held across a layout change stay held, so their release is still a change.
+        xkb_state_update_mask(nst, xkb_state_serialize_mods(s->xkb_st, XKB_STATE_MODS_EFFECTIVE) & 0xFFu, 0, 0, 0, 0, 0);
+        xkb_state_unref(s->xkb_st);
+    }
     if (s->xkb_map) xkb_keymap_unref(s->xkb_map);
     s->xkb_map = map;
     s->xkb_st = nst;
@@ -1271,6 +1284,20 @@ static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
          | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
 }
 
+static void x11_push_mods(LinuxShell *s, uint32_t mods) {
+    ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = mods, .t_ns = mono_ns() });
+}
+
+// Moves the xkb state to an event's core state. `xkb_st` is also what the app was last told: with
+// `report`, a focused window hears of a change to the modifiers.
+static void x11_update_mods(LinuxShell *s, uint16_t state, bool report) {
+    uint32_t was = xkb_mods(s->xkb_st);
+    xkb_state_update_mask(s->xkb_st, x11_state_mods(s, state), 0, 0, 0, 0,
+                          x11_effective_group(state, s->x11_has_xkb, s->x11_mod_mode_switch));
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if (report && s->focused && mods != was) x11_push_mods(s, mods);
+}
+
 static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
     switch (detail) {
         case 1u: *out = UI_BUTTON_LEFT; return true;
@@ -1307,8 +1334,10 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 &s->x11_has_rel, s->x11_last_rel_detail, s->x11_last_rel_time,
                 synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
             if (!s->no_key && s->xkb_st) {
-                uint32_t eff_group = x11_effective_group(kp->state, s->x11_has_xkb, s->x11_mod_mode_switch);
-                xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kp->state), 0, 0, 0, 0, eff_group);
+                // A sent event (XSendEvent) carries a state of its own that the keyboard never had.
+                uint32_t held = xkb_state_serialize_mods(s->xkb_st, XKB_STATE_MODS_EFFECTIVE);
+                uint32_t held_group = xkb_state_serialize_layout(s->xkb_st, XKB_STATE_LAYOUT_EFFECTIVE);
+                x11_update_mods(s, kp->state, s->x11_xkb_ev != 0u && !synthetic);
                 xkb_keysym_t xkb_sym = xkb_state_key_get_one_sym(s->xkb_st, kp->detail);
                 bool core_override = false;
                 xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
@@ -1319,6 +1348,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 } else {
                     key_down_repeat(s, kp->detail, is_rep);
                 }
+                if (synthetic) xkb_state_update_mask(s->xkb_st, held, 0, 0, 0, 0, held_group);
             }
         } else if (type == XCB_KEY_RELEASE) {
             const xcb_key_release_event_t *kr = (const xcb_key_release_event_t *)ev;
@@ -1334,7 +1364,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             if (!s->no_key
                 && (fe->mode == XCB_NOTIFY_MODE_NORMAL || fe->mode == XCB_NOTIFY_MODE_WHILE_GRABBED)
                 && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
-                set_focus(s, type == XCB_FOCUS_IN);
+                bool on = type == XCB_FOCUS_IN;
+                // StateNotify also reaches an unfocused window, so `xkb_st` is current here: modifiers
+                // held as focus moves are let go by the window losing it and reported by the one gaining it.
+                uint32_t mods = s->focused != on ? xkb_mods(s->xkb_st) : 0u;
+                if (!on && mods != 0u) x11_push_mods(s, 0u);
+                set_focus(s, on);
+                if (on && mods != 0u) x11_push_mods(s, mods);
             }
         } else if (type == XCB_MOTION_NOTIFY) {
             if (!s->ignores_mouse) {
@@ -1449,6 +1485,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     if (!refreshed_mods && (xm.changed & X11_XKB_MOD_MAP_MASK) != 0u) {
                         x11_keymap_refresh_mods(s);
                     }
+                }
+            } else if (sub == 2u && s->xkb_st) {
+                XkbStateNotifyWire sn;
+                memcpy(&sn, ev, sizeof(sn));
+                if (s->x11_xkb_core_dev == 0u || sn.device_id == s->x11_xkb_core_dev) {
+                    x11_update_mods(s, (uint16_t)(sn.mods | ((sn.group & 3u) << 13u)), true);
                 }
             }
         } else if (type == XCB_MAPPING_NOTIFY && !s->no_key) {
