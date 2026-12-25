@@ -1159,6 +1159,21 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
     return true;
 }
 
+// Writes the states the window is to have, which the window manager reads as it maps, and returns
+// how many `states` holds.
+static uint32_t x11_write_wm_state(LinuxShell *s, xcb_atom_t states[3]) {
+    if (s->net_state == XCB_ATOM_NONE) return 0u;
+    uint32_t n = 0u;
+    if (s->x11_above && s->net_above != XCB_ATOM_NONE) states[n++] = s->net_above;
+    if (s->no_key || s->is_panel) {
+        xcb_atom_t sticky = intern(s->xcb, "_NET_WM_STATE_STICKY");
+        if (sticky != XCB_ATOM_NONE) states[n++] = sticky;
+    }
+    if (s->fullscreen && s->net_full != XCB_ATOM_NONE) states[n++] = s->net_full;
+    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, s->net_state, XCB_ATOM_ATOM, 32, n, states);
+    return n;
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1235,12 +1250,9 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
                 xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, wm_type, XCB_ATOM_ATOM, 32, 1, &kind_atom);
             }
         }
-        xcb_atom_t states[2] = { s->net_above, intern(s->xcb, "_NET_WM_STATE_STICKY") };
-        uint32_t sn = 0;
-        for (uint32_t i = 0; i < 2; i++) if (states[i] != XCB_ATOM_NONE) states[sn++] = states[i];
-        if (s->net_state != XCB_ATOM_NONE && sn > 0) {
-            xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, s->net_state, XCB_ATOM_ATOM, 32, sn, states);
-        }
+        s->x11_above = true;
+        xcb_atom_t states[3];
+        (void)x11_write_wm_state(s, states);
     }
     x11_set_identity(s);
     if (ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
@@ -1278,6 +1290,23 @@ static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
         case 2u: *out = UI_BUTTON_MIDDLE; return true;
         default: return false;
     }
+}
+
+// The window manager can change fullscreen by itself (its own key or menu); what it says is what a
+// hidden window comes back with. A hidden window's state is the manager forgetting it, not news.
+static void x11_sync_fullscreen(LinuxShell *s) {
+    if (!ui_shell_core_is_visible(&s->core)) return;
+    xcb_get_property_reply_t *r = xcb_get_property_reply(
+        s->xcb, xcb_get_property(s->xcb, 0, s->xwin, s->net_state, XCB_ATOM_ATOM, 0u, 64u), NULL);
+    if (!r) return;
+    bool full = false;
+    if (r->type == XCB_ATOM_ATOM && r->format == 32u) {
+        const xcb_atom_t *atoms = (const xcb_atom_t *)xcb_get_property_value(r);
+        size_t n = (size_t)xcb_get_property_value_length(r) / sizeof(xcb_atom_t);
+        for (size_t i = 0u; i < n; i++) full = full || atoms[i] == s->net_full;
+    }
+    free(r);
+    s->fullscreen = full;
 }
 
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
@@ -1405,6 +1434,8 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                        && pn->window == s->xroot && pn->atom == s->xkb_rules_names
                        && pn->state == XCB_PROPERTY_NEW_VALUE) {
                 x11_load_xkb_keymap(s, false);
+            } else if (s->net_state != XCB_ATOM_NONE && pn->window == s->xwin && pn->atom == s->net_state) {
+                x11_sync_fullscreen(s);
             }
         } else if (type == XCB_EXPOSE) {
             const xcb_expose_event_t *ex = (const xcb_expose_event_t *)ev;
@@ -1662,26 +1693,42 @@ UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
         (display.revents & (POLLHUP | POLLERR | POLLNVAL))) shell_die(s);
 }
 
-UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {
-    if (!ui_shell_core_is_visible(&s->core)) xcb_unmap_window(s->xcb, s->xwin);
-    else xcb_map_window(s->xcb, s->xwin);
-    xcb_flush(s->xcb);
-}
-
-UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level) {
-    if (!s->xcb || s->net_state == XCB_ATOM_NONE || s->net_above == XCB_ATOM_NONE) return 0u;
+// Asks the window manager, through the root as the EWMH says, to drop (0), add (1) or toggle (2) a
+// state of a mapped window.
+static void x11_request_wm_state(LinuxShell *s, uint32_t action, xcb_atom_t state) {
     xcb_client_message_event_t cm;
     memset(&cm, 0, sizeof(cm));
     cm.response_type = XCB_CLIENT_MESSAGE;
     cm.format = 32;
     cm.window = s->xwin;
     cm.type = s->net_state;
-    cm.data.data32[0] = level >= UI_WINDOW_LEVEL_FLOATING ? 1u : 0u;
-    cm.data.data32[1] = s->net_above;
+    cm.data.data32[0] = action;
+    cm.data.data32[1] = state;
     cm.data.data32[3] = 1u;
     xcb_send_event(s->xcb, 0, s->xroot,
                    XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
                    (const char *)&cm);
+}
+
+UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {
+    if (!ui_shell_core_is_visible(&s->core)) {
+        xcb_unmap_window(s->xcb, s->xwin);
+    } else {
+        // A window manager forgets _NET_WM_STATE when a window hides. One still handling that hide
+        // also erases what is written here, so ask again once the window is mapped.
+        xcb_atom_t states[3];
+        uint32_t n = x11_write_wm_state(s, states);
+        xcb_map_window(s->xcb, s->xwin);
+        for (uint32_t i = 0u; i < n; i++) x11_request_wm_state(s, 1u, states[i]);
+    }
+    xcb_flush(s->xcb);
+}
+
+UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level) {
+    if (!s->xcb || s->net_state == XCB_ATOM_NONE || s->net_above == XCB_ATOM_NONE) return 0u;
+    bool above = level >= UI_WINDOW_LEVEL_FLOATING;
+    s->x11_above = above;
+    x11_request_wm_state(s, above ? 1u : 0u, s->net_above);
     xcb_flush(s->xcb);
     return 1u;
 }
@@ -1700,19 +1747,7 @@ UI_LINUX_INTERNAL void x11_set_title(LinuxShell *s) {
 
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
     if (!s->xcb) return 0;
-    // _NET_WM_STATE_TOGGLE (2) of the fullscreen state, sent to the root as the EWMH asks.
-    xcb_client_message_event_t cm;
-    memset(&cm, 0, sizeof(cm));
-    cm.response_type = XCB_CLIENT_MESSAGE;
-    cm.format = 32;
-    cm.window = s->xwin;
-    cm.type = s->net_state;
-    cm.data.data32[0] = 2;
-    cm.data.data32[1] = s->net_full;
-    cm.data.data32[3] = 1;
-    xcb_send_event(s->xcb, 0, s->xroot,
-                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
-                   (const char *)&cm);
+    x11_request_wm_state(s, 2u, s->net_full);
     xcb_flush(s->xcb);
     s->fullscreen = !s->fullscreen;
     return 1;

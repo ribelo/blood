@@ -92,7 +92,7 @@ test "present copies strokes and images inside its call, teardown drains the GPU
         assert (destroy.find("wgpuSurfaceUnconfigure(g->surface);") ?? 99999) < (destroy.find("wgpuDeviceRelease(g->device);") ?? 99999)
         assert c.contains("xcb_connection_has_error(s->xcb)") && wl.contains("wl_display_get_error(s->wl_dpy)")
         assert wl.contains("xdg_toplevel_set_title(s->xdg_top, s->title);") && wl.contains("xdg_toplevel_set_fullscreen(s->xdg_top, NULL);")
-        assert x11.contains("cm.data.data32[1] = s->net_full;")
+        assert x11.contains("x11_request_wm_state(s, 2u, s->net_full);")
         for src in [c, sh_h, wl, x11, gpu, text, h] {
             assert !src.contains("Knife") && !src.contains("knife") && !src.contains("gui2") && !src.contains("blood_mac_")
         }
@@ -7191,6 +7191,155 @@ int main(void) {
     xkb_keymap_unref(s.xkb_map);
     xkb_context_unref(s.xkb_ctx);
     pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "an X11 window shown again asks for its level and fullscreen, which the window manager forgot when it hid" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+enum { STATE = 400, FULL, ABOVE, STICKY };
+static xcb_atom_t prop[8];
+static uint32_t prop_n;
+static uint32_t written; // states the property held as the window mapped
+static uint32_t asked;   // bits of the states asked for since it mapped
+static bool mapped;
+static xcb_generic_event_t *pending;
+
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
+    xcb_generic_event_t *ev = pending;
+    pending = NULL;
+    return ev;
+}
+int xcb_flush(xcb_connection_t *) { return 1; }
+xcb_intern_atom_cookie_t xcb_intern_atom(xcb_connection_t *, uint8_t, uint16_t len, const char *name) {
+    assert(len == strlen("_NET_WM_STATE_STICKY") && memcmp(name, "_NET_WM_STATE_STICKY", len) == 0);
+    return (xcb_intern_atom_cookie_t){ 0 };
+}
+xcb_intern_atom_reply_t *xcb_intern_atom_reply(xcb_connection_t *, xcb_intern_atom_cookie_t, xcb_generic_error_t **) {
+    xcb_intern_atom_reply_t *r = calloc(1, sizeof(*r));
+    assert(r);
+    r->atom = STICKY;
+    return r;
+}
+xcb_void_cookie_t xcb_change_property(xcb_connection_t *, uint8_t mode, xcb_window_t, xcb_atom_t name, xcb_atom_t type, uint8_t format, uint32_t n, const void *data) {
+    assert(mode == XCB_PROP_MODE_REPLACE && name == STATE && type == XCB_ATOM_ATOM && format == 32 && n <= 8);
+    memcpy(prop, data, n * sizeof(prop[0]));
+    prop_n = n;
+    return (xcb_void_cookie_t){ 0 };
+}
+xcb_get_property_cookie_t xcb_get_property(xcb_connection_t *, uint8_t, xcb_window_t, xcb_atom_t name, xcb_atom_t, uint32_t, uint32_t) {
+    assert(name == STATE);
+    return (xcb_get_property_cookie_t){ 0 };
+}
+xcb_get_property_reply_t *xcb_get_property_reply(xcb_connection_t *, xcb_get_property_cookie_t, xcb_generic_error_t **) {
+    xcb_get_property_reply_t *r = calloc(1, sizeof(*r) + sizeof(prop));
+    assert(r);
+    *r = (xcb_get_property_reply_t){ .format = 32, .type = XCB_ATOM_ATOM, .value_len = prop_n, .length = prop_n };
+    memcpy(r + 1, prop, prop_n * sizeof(prop[0]));
+    return r;
+}
+static uint32_t held(void) {
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < prop_n; i++) bits |= 1u << (prop[i] - STATE);
+    return bits;
+}
+xcb_void_cookie_t xcb_map_window(xcb_connection_t *, xcb_window_t) {
+    written = held();
+    asked = 0;
+    mapped = true;
+    return (xcb_void_cookie_t){ 0 };
+}
+xcb_void_cookie_t xcb_unmap_window(xcb_connection_t *, xcb_window_t) {
+    mapped = false;
+    return (xcb_void_cookie_t){ 0 };
+}
+xcb_void_cookie_t xcb_send_event(xcb_connection_t *, uint8_t, xcb_window_t, uint32_t, const char *raw) {
+    xcb_client_message_event_t cm;
+    memcpy(&cm, raw, sizeof(cm));
+    assert(cm.type == STATE);
+    if (mapped && cm.data.data32[0] == 1) asked |= 1u << (cm.data.data32[1] - STATE);
+    return (xcb_void_cookie_t){ 0 };
+}
+
+static void state_changed(LinuxShell *s) {
+    xcb_property_notify_event_t *pn = calloc(1, sizeof(xcb_generic_event_t));
+    assert(pn);
+    *pn = (xcb_property_notify_event_t){ .response_type = XCB_PROPERTY_NOTIFY, .window = s->xwin, .atom = STATE };
+    pending = (xcb_generic_event_t *)pn;
+    pump_x11(s);
+}
+static void hide(LinuxShell *s) {
+    ui_shell_core_set_visible(&s->core, false);
+    x11_set_visible(s);
+    prop_n = 0;
+    state_changed(s);
+}
+// Shows the window and wants exactly `bits`, both in the property it maps with and asked for after.
+static void show(LinuxShell *s, uint32_t bits) {
+    ui_shell_core_set_visible(&s->core, true);
+    x11_set_visible(s);
+    assert(mapped && written == bits && asked == bits);
+}
+
+static void open_shell(LinuxShell *s) {
+    s->kind = UI_SURFACE_XCB;
+    s->xcb = (xcb_connection_t *)s;
+    s->xwin = 7;
+    s->net_state = STATE;
+    s->net_full = FULL;
+    s->net_above = ABOVE;
+    ui_shell_core_init(&s->core, true);
+}
+
+int main(void) {
+    const uint32_t full = 1u << (FULL - STATE), above = 1u << (ABOVE - STATE), sticky = 1u << (STICKY - STATE);
+    LinuxShell a = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    open_shell(&a);
+    hide(&a);
+    show(&a, 0);
+
+    // Fullscreen survives a hide, and can be left or entered while hidden.
+    assert(x11_toggle_fullscreen(&a) == 1);
+    hide(&a);
+    show(&a, full);
+    hide(&a);
+    assert(x11_toggle_fullscreen(&a) == 1);
+    show(&a, 0);
+
+    // The window manager's own key takes the window in and out of fullscreen.
+    prop[0] = FULL;
+    prop_n = 1;
+    state_changed(&a);
+    hide(&a);
+    show(&a, full);
+    prop_n = 0;
+    state_changed(&a);
+    hide(&a);
+    show(&a, 0);
+
+    // A window level holds the same way.
+    assert(x11_set_window_level(&a, UI_WINDOW_LEVEL_FLOATING) == 1);
+    hide(&a);
+    show(&a, above);
+    hide(&a);
+    assert(x11_set_window_level(&a, 0) == 1);
+    show(&a, 0);
+
+    LinuxShell p = { .mu = PTHREAD_MUTEX_INITIALIZER, .is_panel = true };
+    open_shell(&p);
+    assert(x11_set_window_level(&p, UI_WINDOW_LEVEL_FLOATING) == 1);
+    hide(&p);
+    show(&p, above | sticky);
+    pthread_mutex_destroy(&a.mu);
+    pthread_mutex_destroy(&p.mu);
     return 0;
 }
 "##

@@ -204,6 +204,7 @@ typedef struct LinuxShell {
     xcb_window_t      xwin;
     xcb_window_t      xroot;
     bool              x11_positioned;
+    bool              x11_above;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
     uint32_t          x11_last_rel_time;
