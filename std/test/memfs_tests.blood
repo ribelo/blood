@@ -2122,6 +2122,67 @@ priv fn verify_dot_leaf_and_trailing_target_parity(root: str) needs { std.sys.Fs
     assert std.sys.Fs.read("$root/file")? == [1u8, 2u8, 3u8]
 }
 
+/// Parity suite for tree operations on empty paths and trailing separators. `remove_tree` unlinks
+/// a symlink spelled `link/` without touching its target, but `file/` still needs a directory.
+priv fn verify_tree_op_path_parity(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert symlink_err_kind(try std.sys.Fs.make_dir_all("")) == .Some(.Invalid)
+    assert symlink_err_kind(try std.sys.Fs.remove_tree("")) == .Some(.Invalid)
+
+    std.sys.Fs.make_dir_all("$root/target/sub")?
+    std.sys.Fs.write("$root/target/sub/keep", [1u8, 2u8])?
+    std.sys.Fs.write("$root/file", [3u8])?
+
+    // A terminal dot is refused before the link resolves.
+    std.sys.Fs.symlink("target", "$root/ln")?
+    for leaf in ["ln/.", "ln/./", "ln/.."] {
+        assert symlink_err_kind(try std.sys.Fs.remove_tree("$root/$leaf")) == .Some(.Invalid)
+        assert std.sys.Fs.read_link("$root/ln")? == "target"
+    }
+
+    // A trailing separator unlinks the link itself, whatever it points at.
+    for (target, leaf) in [("target", "ln/"), ("target", "ln///"), ("file", "ln/"), ("missing", "ln/"), ("ln", "ln/")] {
+        std.sys.Fs.remove_tree("$root/ln")?
+        std.sys.Fs.symlink(target, "$root/ln")?
+        std.sys.Fs.remove_tree("$root/$leaf")?
+        assert !std.sys.Fs.exists("$root/ln")?
+        assert std.sys.Fs.read("$root/target/sub/keep")? == [1u8, 2u8]
+        assert std.sys.Fs.read("$root/file")? == [3u8]
+    }
+
+    for leaf in ["file/", "file///", "file/child", "file/child/"] {
+        assert symlink_err_kind(try std.sys.Fs.remove_tree("$root/$leaf")) == .Some(.NotDir)
+    }
+    assert std.sys.Fs.read("$root/file")? == [3u8]
+
+    // The separator only spares the final link: an intermediate one is still followed.
+    std.sys.Fs.symlink("target", "$root/ln")?
+    std.sys.Fs.remove_tree("$root/ln/sub/")?
+    assert !std.sys.Fs.exists("$root/target/sub")?
+    assert std.sys.Fs.read_link("$root/ln")? == "target"
+    std.sys.Fs.remove_tree("$root/target/")?
+    assert !std.sys.Fs.exists("$root/target")?
+    std.sys.Fs.remove_tree("$root/target/")?
+    std.sys.Fs.remove_tree("$root/file")?
+    assert !std.sys.Fs.exists("$root/file")?
+}
+
+test "MemFs, SimFs, and SystemFs agree on empty and trailing-slash tree operations" {
+    provide { std.sys.MemFs } {
+        verify_tree_op_path_parity("tree_root")?
+        verify_tree_op_path_parity("/tree_abs")?
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        verify_tree_op_path_parity("/tree_sim")?
+    }
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.SystemFs } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "memfs_tree_op_parity")?
+            defer dir.close_quiet()
+            verify_tree_op_path_parity(dir.path().clone())?
+        }
+    }
+}
+
 test "MemFs, SimFs, and SystemFs reject terminal dot/dot-dot mutations and trailing-slash symlink open creates" {
     provide { std.sys.MemFs } {
         verify_dot_leaf_and_trailing_target_parity("dot_root")?
