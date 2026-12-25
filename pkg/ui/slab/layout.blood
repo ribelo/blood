@@ -663,7 +663,7 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                         ui.Sizing.Hug => {
                             let want = laid.nat[j].w
                             if hugs_fit { want } else {
-                                let capped = if want < hug_cap { want } else { hug_cap }
+                                let capped = clamp_w(decl, j, if want < hug_cap { want } else { hug_cap })
                                 let raw_got = if capped < hug_left { capped } else { hug_left }
                                 let got = clamp_w(decl, j, raw_got)
                                 hug_left = ui.nonneg_f32(hug_left - got)
@@ -765,32 +765,55 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
 /// Fair water-filling width cap across multiple `Len.Hug` children in an overflowing `Row`:
 /// compact `Hug` siblings (`nat.w <= remaining / remaining_hugs`) keep their full width, while
 /// wider `Hug` siblings share the rest instead of the first wide child starving later siblings to 0.
+/// A sibling whose `min_w` is above the share keeps `min_w`, and the others share what that leaves,
+/// so the cap does not depend on child order and the widths overflow only when the minimums do.
 @budget(max_heap_allocs: 0)
 priv fn row_hug_cap(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, laid: ui.engine.Laid, i: u64, end: u64, available: f32, hugs: u64) -> f32 {
     let rem_room = available
     let rem_hugs = hugs
     let floor: f32 = -1.0
+    let ceil = ui.MAX_LAYOUT_F32
+    let share = available
     loop {
-        if rem_hugs == 0u64 { break available }
-        let share = rem_room / rem_hugs.to_f32()
+        // The cap lies in `floor..=ceil`: siblings outside it are settled at `nat.w` or `min_w`.
+        if rem_hugs == 0u64 { break share }
+        share = rem_room / rem_hugs.to_f32()
         let small_sum: f32 = 0.0
         let small_count: u64 = 0u64
+        let small_slack: f32 = 0.0
+        let min_sum: f32 = 0.0
+        let min_count: u64 = 0u64
+        let min_excess: f32 = 0.0
         loop (j: u64 = i + 1) {
             if j >= end { break () } else {
                 if widths[j] is ui.Sizing.Hug {
                     let w = laid.nat[j].w
-                    if w > floor && w <= share {
-                        small_sum = small_sum + w
-                        small_count = small_count + 1u64
+                    let (lo, _) = effective_bounds_axis(decl, j, true)
+                    if w > floor && lo <= ceil {
+                        if lo > share {
+                            min_sum = min_sum + lo
+                            min_count = min_count + 1u64
+                            min_excess = min_excess + (lo - share)
+                        } else if w <= share {
+                            small_sum = small_sum + w
+                            small_count = small_count + 1u64
+                            small_slack = small_slack + (share - w)
+                        }
                     }
                 }
                 continue(decl.end[j].to_u64())
             }
         }
-        if small_count == 0u64 { break if share > floor { share } else { floor } }
-        rem_room = ui.nonneg_f32(rem_room - small_sum)
-        rem_hugs = rem_hugs - small_count
-        floor = share
+        if min_count > 0u64 && min_excess > small_slack {
+            // The minimums need more than the compact siblings give back: the cap is below `share`.
+            rem_room = ui.nonneg_f32(rem_room - min_sum)
+            rem_hugs = rem_hugs - min_count
+            ceil = share
+        } else if small_count > 0u64 {
+            rem_room = ui.nonneg_f32(rem_room - small_sum)
+            rem_hugs = rem_hugs - small_count
+            floor = share
+        } else { break if share > floor { share } else { floor } }
     }
 }
 

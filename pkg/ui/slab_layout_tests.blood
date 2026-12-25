@@ -1399,6 +1399,72 @@ test "warm layout with Justify and min/max bounds allocates zero bytes on the he
     assert laid.target[0u64].w == 390.0
 }
 
+/// Declares a `Hug` child `nat` points wide that may shrink to `min_w`.
+priv fn hug_child(mut v: ui.View<Msg>, key: str, nat: f32, min_w: f32) {
+    v.col(key, ui.Box.hug().with_min(min_w, 0.0), |mut v| {
+        v.spacer("s", .Fixed { pt: nat }, .Fixed { pt: 10.0 })
+    })
+}
+
+test "a constrained row reserves min_w across Hug siblings in either order" {
+    for a_first in [false, true] {
+        let v = ui.View.new<Msg>(16u64, 400.0, 100.0)
+        v.col("root", ui.Box {}, |mut v| {
+            v.row("r", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug }, |mut v| {
+                if a_first { hug_child(mut v, "a", 300.0, 150.0) }
+                hug_child(mut v, "b", 300.0, 0.0)
+                if !a_first { hug_child(mut v, "a", 300.0, 150.0) }
+            })
+        })
+        let laid = ui.engine.Laid.new(16u64)
+        ui.engine.place(v.decl, 400.0, 100.0, ui.OutlineText {}, mut laid)
+        let r = ui.Id.root().child("root").child("r")
+        let a = laid.target[node_ix(v.decl, r.child("a"))]
+        let b = laid.target[node_ix(v.decl, r.child("b"))]
+        assert a.w == 150.0 && b.w == 50.0
+        assert a.x + a.w <= 200.0 && b.x + b.w <= 200.0
+        assert if a_first { a.x == 0.0 && b.x == 150.0 } else { b.x == 0.0 && a.x == 50.0 }
+    }
+}
+
+test "a constrained row settles three Hug siblings with cascading, compact and unsatisfiable min_w" {
+    let v = ui.View.new<Msg>(64u64, 400.0, 400.0)
+    v.col("root", ui.Box {}, |mut v| {
+        // 100 each breaks a's 160; the 70 then left for each breaks c's 80; b keeps 60.
+        v.row("cascade", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug }, |mut v| {
+            hug_child(mut v, "b", 300.0, 0.0)
+            hug_child(mut v, "c", 300.0, 80.0)
+            hug_child(mut v, "a", 300.0, 160.0)
+        })
+        // The compact sibling keeps its 20; gaps and a Fixed sibling come off the top.
+        v.row("compact", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 10.0 }, |mut v| {
+            hug_child(mut v, "b", 300.0, 0.0)
+            v.spacer("fixed", .Fixed { pt: 30.0 }, .Fixed { pt: 10.0 })
+            hug_child(mut v, "c", 20.0, 0.0)
+            hug_child(mut v, "a", 300.0, 150.0)
+        })
+        // Minimums alone exceed the row: they hold, and the flexible sibling gives up its width.
+        v.row("over", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug }, |mut v| {
+            hug_child(mut v, "b", 300.0, 0.0)
+            hug_child(mut v, "c", 300.0, 90.0)
+            hug_child(mut v, "a", 300.0, 150.0)
+        })
+    })
+    let laid = ui.engine.Laid.new(64u64)
+    ui.engine.place(v.decl, 400.0, 400.0, ui.OutlineText {}, mut laid)
+    let root = ui.Id.root().child("root")
+    let widths = [("cascade", 60.0f32, 80.0f32, 160.0f32), ("compact", 30.0, 20.0, 150.0), ("over", 0.0, 90.0, 150.0)]
+    for (row, b, c, a) in widths {
+        let r = root.child(row)
+        assert laid.target[node_ix(v.decl, r.child("b"))].w == b
+        assert laid.target[node_ix(v.decl, r.child("c"))].w == c
+        assert laid.target[node_ix(v.decl, r.child("a"))].w == a
+    }
+    let last = laid.target[node_ix(v.decl, root.child("compact").child("a"))]
+    assert last.x + last.w == 260.0
+    warm_justify_and_bounds(v.decl, mut laid)
+}
+
 priv fn find_run_rect(fb: ui.engine.FrameBuffers, decl: ui.engine.Decl, ix: u64) -> Option<[f32; 4]> {
     let at = decl.text_at[ix]
     let len = decl.text_len[ix]
