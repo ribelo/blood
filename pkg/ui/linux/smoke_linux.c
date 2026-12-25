@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <fontconfig/fontconfig.h>
 #include "ui_linux.h"
 #include "../ui_clips.h"
 
@@ -491,6 +492,25 @@ static bool draws_every_instance(void) {
     return ok;
 }
 
+// The file of the bold monospace face Fontconfig finds, DejaVu's where it is installed; empty when
+// there is none.
+static void bold_mono_file(char *out, size_t cap) {
+    out[0] = 0;
+    FcPattern *pat = FcNameParse((const FcChar8 *)"DejaVu Sans Mono,monospace:bold:scalable=true");
+    if (!pat) return;
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    FcPattern *match = FcFontMatch(NULL, pat, &res);
+    FcChar8 *file = NULL;
+    if (match && FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch) {
+        int n = snprintf(out, cap, "%s", (const char *)file);
+        if (n < 0 || (size_t)n >= cap) out[0] = 0;
+    }
+    if (match) FcPatternDestroy(match);
+    FcPatternDestroy(pat);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
@@ -506,8 +526,8 @@ int main(int argc, char **argv) {
     unsigned passes = 0;
     if (!blood_linux_post_next(host, count_pass, &passes)) return 2;
     static const char family[] = "DejaVu Serif";
-    const char *file = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
-    if (access(file, R_OK) != 0) file = "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf";
+    char file[1024];
+    bold_mono_file(file, sizeof(file));
     static const char missing[] = "No Such Family Anywhere";
     uint64_t fam_ok = blood_linux_font(host, 16, (const uint8_t *)family, sizeof(family) - 1, 2);
     uint64_t file_ok = blood_linux_font(host, 17, (const uint8_t *)file, strlen(file), 0);

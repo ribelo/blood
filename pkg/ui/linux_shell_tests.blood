@@ -1,7 +1,7 @@
 /// `ui.LinuxShell` proved headless, and the Linux host judged from outside: clang-23 compiles every
 /// C file in `pkg/ui/linux` with `-std=c23 -Wall -Wextra -Werror`, and `smoke_linux.c` drives every
 /// `blood_linux_*` entry headless through real Vulkan (wgpu-native) into a PNG it checks. Off Linux,
-/// or on a box without the `-dev` headers pkg-config names (or without wgpu-native in /usr/local),
+/// or on a box without the `-dev` headers pkg-config names (or whose `cc_bin` finds no wgpu-native),
 /// the outside judges pass without running.
 namespace ui.linux_shell_tests
 
@@ -192,6 +192,59 @@ priv fn pkg_flags(what: str) -> Option<Vec<str>> needs { std.sys.Process } fails
     }
 }
 
+/// Links wgpu-native from `/usr/local/lib`, or from wherever else `cc_bin` looks.
+priv const WGPU_LINK: [str; 3] = ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lwgpu_native"]
+
+/// Whether `cc_bin` finds the wgpu-native headers.
+priv fn has_wgpu_headers() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    wgpu_probe(["-fsyntax-only"])?
+}
+
+/// Whether `cc_bin` finds the wgpu-native headers and links its library. The compiler answers, so a
+/// `BLOOD_CC` wrapper, a Nix shell and `LIBRARY_PATH` count as much as `/usr/local`.
+priv fn has_wgpu() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    wgpu_probe([a.clone() for a in WGPU_LINK])?
+}
+
+priv fn wgpu_probe(flags: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("ui_linux_wgpu_probe")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let src = td.join("probe.c")?
+    std.sys.write_text(src, "#include <webgpu/webgpu.h>\n#include <webgpu/wgpu.h>\nint main(void) { return wgpuGetVersion() == 0; }\n")?
+    let argv: Vec<str> = [cc_bin(), src, "-o", td.join("probe.bin")?]
+    for f in flags { argv.push(f.clone()) }
+    run(argv)?.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "has_wgpu finds wgpu-native through a BLOOD_CC wrapper with nothing in /usr/local" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let (real, td) = provide { std.sys.SystemEnv } { (cc_bin(), std.r#test.TempDir.with_prefix("ui_linux_wgpu_cc")?) }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        std.sys.Fs.make_dir_all("$dir/include/webgpu")?
+        std.sys.Fs.make_dir_all("$dir/lib")?
+        std.sys.write_text("$dir/include/webgpu/webgpu.h", "")?
+        std.sys.write_text("$dir/include/webgpu/wgpu.h", "unsigned wgpuGetVersion(void);\n")?
+        std.sys.write_text("$dir/wgpu.c", "unsigned wgpuGetVersion(void) { return 29; }\n")?
+        let lib = run([real.clone(), "-shared", "-fPIC", "$dir/wgpu.c", "-o", "$dir/lib/libwgpu_native.so"])?
+        assert lib.status is std.sys.Exit.Code { code: 0 }
+        // `env -i` hides a wgpu-native the environment names, so only the wrapper's flags find one.
+        let exec = "exec env -i PATH=\"$$PATH\" '$real'"
+        std.sys.write_text("$dir/with", "#!/bin/sh\n$exec -I'$dir/include' -L'$dir/lib' \"$$@\"\n")?
+        std.sys.write_text("$dir/without", "#!/bin/sh\n$exec \"$$@\"\n")?
+        assert run(["chmod", "+x", "$dir/with", "$dir/without"])?.status is std.sys.Exit.Code { code: 0 }
+        let local = std.sys.Fs.exists("/usr/local/lib/libwgpu_native.so")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", dir)
+            std.sys.Env.Test.set("BLOOD_CC", "$dir/with")
+            assert has_wgpu_headers()? && has_wgpu()?
+            std.sys.Env.Test.set("BLOOD_CC", "$dir/without")
+            assert has_wgpu()? == local
+        }
+    }
+}
+
 /// Every C file of the Linux host, the smoke driver and the generated Wayland protocol code.
 priv fn linux_c() -> Vec<str> {
     [
@@ -202,11 +255,11 @@ priv fn linux_c() -> Vec<str> {
 
 test "every C file in pkg/ui/linux compiles under clang-23 -std=c23 -Wall -Wextra -Werror" {
     if std.os.target_os() != 0u8 { return }
-    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let flags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
-        if !std.sys.Fs.exists("/usr/local/include/webgpu/webgpu.h")? { return }
+        if !has_wgpu_headers()? { return }
         for file in linux_c() {
-            let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-fsyntax-only"]
+            let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-c", "-o", "/dev/null"]
             for f in flags { argv.push(f.clone()) }
             argv.push(file.clone())
             let out = run(argv)?
@@ -248,15 +301,15 @@ test "the headless Linux host renders fonts, an uploaded image and moving stroke
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let cflags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
         let libs = match pkg_flags("--libs")? { Option.Some { value } => value, Option.None => return }
-        if !std.sys.Fs.exists("/usr/local/lib/libwgpu_native.so")? { return }
+        if !has_wgpu()? { return }
         let td = std.r#test.TempDir.with_prefix("ui_linux_smoke")?
         defer std.r#test.TempDir.close_quiet(move td)
         let bin: str = td.join("smoke.bin")?
         let png: str = td.join("smoke.png")?
-        let argv: Vec<str> = ["clang-23", "-std=c23", "-O1", "-Wall", "-Wextra", "-Werror"]
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-O1", "-Wall", "-Wextra", "-Werror"]
         for f in cflags { argv.push(f.clone()) }
         for file in linux_c() { argv.push(file.clone()) }
-        for a in ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lwgpu_native"] { argv.push(a.clone()) }
+        for a in WGPU_LINK { argv.push(a.clone()) }
         for f in libs { argv.push(f.clone()) }
         for a in ["-lm", "-o", bin.clone()] { argv.push(a.clone()) }
         let built = run(argv)?
@@ -311,7 +364,7 @@ test "LinuxHost display_at_pointer and window_display keep 64-byte DisplayMetric
         let cpath: str = td.join("display_stub.c")?
         let bpath: str = td.join("display_stub.bin")?
         std.sys.write_text(cpath, src)?
-        let built = run(["clang-23", "-std=c23", "-Wall", "-Wextra", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac", cpath, "-o", bpath.clone()])?
+        let built = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac", cpath, "-o", bpath.clone()])?
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run([bpath])?
         assert ran.status is std.sys.Exit.Code { code: 0 }
@@ -334,7 +387,12 @@ test "Slice 4 Linux a11y & IME: optional AT-SPI/text-input-v3 guards, 64B/32B _S
     }
 }
 
-priv fn cc_bin() -> str { if std.os.target_os() == 0u8 { "clang-23" } else { "clang" } }
+/// The compiler the outside judges run: `BLOOD_CC`, else the `clang-23` CI pins on Linux, else `clang`.
+priv fn cc_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_CC") is .Some(cc) && cc != "" { return cc }
+    if std.os.target_os() == 0u8 && std.sys.which("clang-23", .BinaryOnly) is .Some(cc) { return cc }
+    "clang"
+}
 
 priv fn bin_name(stem: str) -> str {
     let s: str = stem.clone()
@@ -368,7 +426,7 @@ test "W1-A: ui_host_table.h enforces 16-slot gen/ABA safety, deferred close, and
             let inc_td: str = "-I${td.path()}"
             let wchk = run([
                 cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
-                "-Ipkg/ui", inc_td, "-fsyntax-only", win_c,
+                "-Ipkg/ui", inc_td, "-c", win_c, "-o", "/dev/null",
             ])?
             assert wchk.status is std.sys.Exit.Code { code: 0 }
         }
@@ -391,7 +449,7 @@ test "W1-A: ui_shell_core.h enforces lock-free wake coalescing, monotonic close,
         let ran = run([bpath])?
         assert ran.status is std.sys.Exit.Code { code: 0 }
 
-        let c11: Vec<str> = [cc_bin(), "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Ipkg/ui", "-fsyntax-only", "pkg/ui/ui_shell_core_test.c"]
+        let c11: Vec<str> = [cc_bin(), "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Ipkg/ui", "-c", "pkg/ui/ui_shell_core_test.c", "-o", td.join("shell_core_c11.o")?]
         let c11_built = run(c11)?
         assert c11_built.status is std.sys.Exit.Code { code: 0 }
 
@@ -647,7 +705,7 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     let bpath: str = td.join("wayland.bin")?
     // No probe links the GPU, so every one needs its limit.
     std.sys.write_text(cpath, "${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\n")?
-    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
+    let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
     for f in cflags { argv.push(f.clone()) }
     for a in [
         cpath, "pkg/ui/linux/protocols_linux.c", "-ffunction-sections", "-Wl,--gc-sections",
@@ -1595,7 +1653,7 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
         let cpath: str = td.join("font_metrics.c")?
         let bpath: str = td.join("font_metrics.bin")?
         std.sys.write_text(cpath, c_src)?
-        let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
         for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
         argv.push("pkg/ui/linux/text_linux.c")
         argv.push(cpath)
@@ -2116,7 +2174,7 @@ int main(void) {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let cflags = match pkg_flags("--cflags")? { Option.Some { value } => value, Option.None => return }
         let libs = match pkg_flags("--libs")? { Option.Some { value } => value, Option.None => return }
-        if !std.sys.Fs.exists("/usr/local/lib/libwgpu_native.so")? { return }
+        if !has_wgpu()? { return }
         let td = std.r#test.TempDir.with_prefix("ui_linux_inbox_never_drop")?
         defer std.r#test.TempDir.close_quiet(move td)
         let cpath: str = td.join("inbox_never_drop.c")?
@@ -2318,7 +2376,7 @@ int main(void) {
             "pkg/ui/linux/a11y_linux.c", "pkg/ui/linux/protocols_linux.c",
         ] { argv.push(file.clone()) }
         argv.push(cpath)
-        for a in ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lwgpu_native"] { argv.push(a.clone()) }
+        for a in WGPU_LINK { argv.push(a.clone()) }
         for f in libs { argv.push(f.clone()) }
         for a in ["-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
         let built = run(argv)?
@@ -5249,15 +5307,16 @@ priv fn run_gpu_probe(probe: str) -> Option<std.sys.Output>
 {
     let .Some(cflags) = pkg_flags("--cflags")? else { return .None }
     let .Some(libs) = pkg_flags("--libs")? else { return .None }
-    if !std.sys.Fs.exists("/usr/local/lib/libwgpu_native.so")? { return .None }
+    if !has_wgpu()? { return .None }
     let td = std.r#test.TempDir.with_prefix("ui_linux_gpu")?
     defer std.r#test.TempDir.close_quiet(move td)
     let src = td.join("gpu.c")?
     let bin = td.join("gpu.bin")?
     std.sys.write_text(src, probe)?
-    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
+    let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
     for f in cflags { argv.push(f.clone()) }
-    for a in [src, "pkg/ui/linux/text_linux.c", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lwgpu_native"] { argv.push(a.clone()) }
+    for a in [src, "pkg/ui/linux/text_linux.c"] { argv.push(a.clone()) }
+    for a in WGPU_LINK { argv.push(a.clone()) }
     for f in libs { argv.push(f.clone()) }
     for a in ["-lm", "-o", bin.clone()] { argv.push(a.clone()) }
     let built = run(argv)?
