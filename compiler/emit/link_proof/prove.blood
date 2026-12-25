@@ -425,6 +425,7 @@ priv fn lp_hash_toolchain_and_env(
             .None => m.push_byte(0)
         }
     }
+    native_wrapper_env_fields(mut m)
     for knob in NATIVE_LINK_KNOBS {
         native_field(mut m, "$knob=${blood.drive_core.env_text(knob)}")
     }

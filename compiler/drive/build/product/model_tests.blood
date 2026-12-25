@@ -83,3 +83,42 @@ test "build_product_base and daemon_env_digest distinguish ZERO_AR_DATE unset, e
         }
     }
 }
+
+test "build product, daemon and verdict keys bind the Nix wrapper environment" {
+    if std.os.windows() { return }
+    let .Ok(d_unset) = daemon_env_digest(["PATH=/usr/bin"]) else { return assert false }
+    assert daemon_env_digest(["PATH=/usr/bin", "NIX_PATH=nixpkgs=/x"]) == .Ok(d_unset.clone())
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.system_disk()
+        let .Some(abs) = checkout_dir_key(disk, ".") else { return assert false }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let saved_tc = bp_save_env(["TOOLCHAINS"])
+        defer { bp_restore_env(saved_tc) }
+        bp_unsetenv("TOOLCHAINS")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let cmd = Command.Build { entry: "app.main", out: "$abs/out", dev: false }
+        let inv = CliInvocation { db: "$abs/db", branch: "main", format: .Compact, cmd: cmd.clone() }
+        let req = qv2_request("$abs/db", cmd, id)
+        req.mode = .Incremental
+        for name in [
+            "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnu", "NIX_LDFLAGS",
+            "NIX_LDFLAGS_aarch64_unknown_linux_gnu", "NIX_HARDENING_ENABLE",
+        ] {
+            let saved_env = bp_save_env([name.clone()])
+            defer { bp_restore_env(saved_env) }
+            let seen: Vec<(blood_core.ContentDigest, blood_core.ContentDigest, Option<str>, str)> = []
+            for value in ["-DLOTS=10", "-DLOTS=20", "-DLOTS=10"] {
+                blood.drive_core.host_setenv(name, value)
+                let .Some((_, base)) = build_product_base(disk, inv, abs, QueryStd {}, id, req) else { return assert false }
+                let .Ok(daemon) = daemon_env_digest(["PATH=/usr/bin", "$name=$value"]) else { return assert false }
+                seen.push((base, build_fast_env(), kv_env_lookup(k2_verdict_env_for(.Native), name), daemon))
+                assert kv_env_lookup(k2_verdict_env_for(.PureVm), name) is .None
+            }
+            assert seen[0] == seen[2]
+            assert seen[0].0 != seen[1].0 && seen[0].1 != seen[1].1 && seen[0].3 != seen[1].3
+            assert seen[0].2 == .Some("-DLOTS=10") && seen[1].2 == .Some("-DLOTS=20")
+            assert seen[0].3 != d_unset
+        }
+    }
+}

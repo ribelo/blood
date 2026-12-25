@@ -706,19 +706,12 @@ priv fn native_dep_cache_path(plan: NativePlan, src_path: str, c_driver_id: str,
     let m = std.bytes.Bytes.new()
     native_push_identity_fields(mut m, plan.cc, c_driver_id, plan.target_flag, flags)
     for d in plan.include_dirs { native_field(mut m, d) }
-    // Clang inherits additional include roots. The old depfile can still be
-    // perfectly readable after the search order changes. Preserve order, raw
-    // path bytes and the distinction between an empty value and an unset one.
-    provide { std.sys.SystemEnv } {
-        for name in NATIVE_INCLUDE_ENV {
-            match std.sys.Env.var_bytes(name) {
-                .Some(value) => { m.push_byte(1); native_field_bytes(mut m, value.view_of()) }
-                .None => m.push_byte(0)
-            }
-        }
-    }
+    // Clang inherits additional include roots and a Nix wrapper adds flags. The
+    // old depfile can still be perfectly readable after either changes. Naming
+    // each set variable keeps an empty value distinct from an unset one.
+    native_env_fields(mut m, np_env_inc())
     native_field(mut m, src_path); native_field_bytes(mut m, src)
-    "${plan.objs_dir}/c${blood.digest("blood.native.dep.v6", m.view_of()).hex()}.d"
+    "${plan.objs_dir}/c${blood.digest("blood.native.dep.v7", m.view_of()).hex()}.d"
 }
 
 /// One key field: its byte length, a newline, then its bytes, so no two field lists can spell one
@@ -726,6 +719,22 @@ priv fn native_dep_cache_path(plan: NativePlan, src_path: str, c_driver_id: str,
 priv fn native_field(mut m: std.bytes.Bytes, text: str) {
     m.push_str("${text.len}\n")
     m.push_str(text)
+}
+
+/// The count of `env`, then each name and value as key fields.
+priv fn native_env_fields(mut m: std.bytes.Bytes, env: Vec<(str, std.bytes.Bytes)>) {
+    native_field(mut m, "env:${env.len()}")
+    for (name, value) in env {
+        native_field(mut m, name)
+        native_field_bytes(mut m, value.view_of())
+    }
+}
+
+/// The count of [[blood.drive_core.cc_wrapper_env]], then each name and value as key fields.
+priv fn native_wrapper_env_fields(mut m: std.bytes.Bytes) needs { std.os.Libc } {
+    let env = blood.drive_core.cc_wrapper_env()
+    native_field(mut m, "${env.len()}")
+    for (name, value) in env { native_field(mut m, name); native_field(mut m, value) }
 }
 
 /// One key field from raw bytes (`native_field`), for a source or a header.
@@ -751,11 +760,10 @@ priv fn native_header_digest(mut disk: blood.drive_core.Disk, headers: Vec<str>)
     digest
 }
 
-/// One native object's key: `BLAKE3("blood.native.obj.v4", ...)` over the compiler identity, the
-/// deployment target, the flags, the ordered `include_dirs` and ordered `NATIVE_INCLUDE_ENV`
-/// roots (when non-empty, so `#include_next` order flips `[A, B]` vs `[B, A]` or `CPATH=A:B` vs
-/// `CPATH=B:A` never collide even when the sorted depfile set matches), the source bytes and the
-/// header digest.
+/// One native object's key: `BLAKE3("blood.native.obj.v5", ...)` over the compiler identity, the
+/// deployment target, the flags, the ordered `include_dirs` (when non-empty, so an
+/// `#include_next` order flip `[A, B]` vs `[B, A]` never collides even when the sorted depfile set
+/// matches), the `np_env_inc` environment, the source bytes and the header digest.
 priv fn native_job_key(
     cc: CcIdentity,
     target_flag: str,
@@ -773,19 +781,13 @@ priv fn native_job_key(
         native_field(mut m, "incdirs:${include_dirs.len()}")
         for d in include_dirs { native_field(mut m, d) }
     }
-    if env_inc.len() > 0 {
-        native_field(mut m, "incenv:${env_inc.len()}")
-        for (ename, eval_bytes) in env_inc {
-            native_field(mut m, ename)
-            native_field_bytes(mut m, eval_bytes.view_of())
-        }
-    }
+    native_env_fields(mut m, env_inc)
     if src_path != "" {
         native_field(mut m, "srcpath:$src_path")
     }
     native_field_bytes(mut m, src)
     native_field(mut m, headers.hex())
-    blood.digest("blood.native.obj.v4", m.view_of())
+    blood.digest("blood.native.obj.v5", m.view_of())
 }
 
 priv fn native_obj_key(cc: CcIdentity, target_flag: str, flags: Vec<str>, src: [u8], headers: blood.Hash) -> blood.Hash {

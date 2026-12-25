@@ -114,7 +114,8 @@ priv const DAEMON_ALLOWED_BLOOD_ENV: [str; 21] = [
 ]
 
 /// Non-`BLOOD_*` host variables whose values affect compilation, linking, caching, git fetches, or
-/// output rendering and are folded into `env_digest` (in addition to any `GIT_*` variable).
+/// output rendering and are folded into `env_digest` (in addition to any `GIT_*` variable and the
+/// Nix compiler wrapper's, [[blood.drive_core.cc_wrapper_env_name]]).
 priv const DAEMON_HASHED_HOST_ENV: [str; 45] = [
     "ANDROID_HOME",
     "ANDROID_NDK_HOME",
@@ -392,7 +393,7 @@ priv fn daemon_env_digest(entries: [str]) -> Result<str, DaemonEnvReject> {
                 }
                 kept.insert(k, v)
             }
-        } else if k.starts_with("GIT_") || daemon_in_slice(DAEMON_HASHED_HOST_ENV, k) {
+        } else if k.starts_with("GIT_") || daemon_in_slice(DAEMON_HASHED_HOST_ENV, k) || blood.drive_core.cc_wrapper_env_name(k) {
             if !kept.contains(k) {
                 kept.insert(k, v)
             }

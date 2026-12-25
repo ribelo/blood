@@ -541,7 +541,8 @@ priv struct NativeProofSnapshot {
     priv snapshot_ok: bool = true
 }
 
-/// The `NATIVE_INCLUDE_ENV` values set now, in order, as an object key binds them.
+/// The environment a native compile reads, as an object key binds it: the `NATIVE_INCLUDE_ENV`
+/// values set now, in order, then [[blood.drive_core.cc_wrapper_env]].
 priv fn np_env_inc() -> Vec<(str, std.bytes.Bytes)> needs { std.os.Libc } {
     let out: Vec<(str, std.bytes.Bytes)> = []
     provide { std.sys.SystemEnv } {
@@ -549,6 +550,7 @@ priv fn np_env_inc() -> Vec<(str, std.bytes.Bytes)> needs { std.os.Libc } {
             if std.sys.Env.var_bytes(name) is .Some(v) { out.push((name.clone(), v)) }
         }
     }
+    for (name, value) in blood.drive_core.cc_wrapper_env() { out.push((name.clone(), std.bytes.Bytes.from_vec(std.bytes.of_str(value)))) }
     out
 }
 

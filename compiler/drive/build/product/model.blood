@@ -410,7 +410,8 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
         }
         bind.Pack.pack(blood.drive_core.env_text(knob), mut raw.items)
     }
-    .Some((slot, blood_core.digest("blood.drive.artifact-base.v3", raw)))
+    bind.Pack.pack(blood.drive_core.cc_wrapper_env(), mut raw.items)
+    .Some((slot, blood_core.digest("blood.drive.artifact-base.v4", raw)))
 }
 
 /// Bind the whole capture, including presentations and package policy. The

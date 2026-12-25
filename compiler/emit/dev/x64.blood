@@ -2006,20 +2006,15 @@ priv fn x64_tool_digest_tag(path: str, lane: str) -> Option<str> needs { std.os.
 
 priv fn x64_linker_env_tag() -> str needs { std.os.Libc } {
     let snap = provide { std.sys.SystemEnv } { std.sys.Env.snapshot() }
-    let hasher = std.hash.Blake3.derive_key("blood.x64.linker-env.v3")
+    let m = std.bytes.Bytes.new()
     for name in ["LIBRARY_PATH", "LD_RUN_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX"] {
         match snap.get_bytes(name) {
-            .Some(val) => {
-                let v = val.view_of()
-                let hdr: Vec<u8> = [1u8]
-                hdr.items.push_le(v.len, 8)
-                hasher.update(hdr.view_of())
-                hasher.update(v)
-            }
-            .None => hasher.update([0u8])
+            .Some(val) => { m.push_byte(1); native_field_bytes(mut m, val.view_of()) }
+            .None => m.push_byte(0)
         }
     }
-    blood.hash_from_bytes(hasher.finish()).hex()
+    native_wrapper_env_fields(mut m)
+    blood.digest("blood.x64.linker-env.v4", m.view_of()).hex()
 }
 
 priv fn x64_linker_id(clang: str, lld_tag: str, lld_path: Option<str>) -> Option<str> needs { std.os.Libc } {

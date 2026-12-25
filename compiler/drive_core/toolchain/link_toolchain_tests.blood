@@ -2523,3 +2523,38 @@ test "drive_core: PathStyle.Windows rejects extensionless lld/clang and scans >=
         assert newest_versioned_clang_for(win_path, .Windows) == .Some("clang-21.exe")
     }
 }
+
+test "drive_core: cc_wrapper_env names bare, role-suffixed and platform-suffixed Nix wrapper variables" {
+    for i in 1..CC_WRAPPER_ENV.len() { assert CC_WRAPPER_ENV[i - 1].cmp(CC_WRAPPER_ENV[i]) is .Less }
+    for name in [
+        "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnu", "NIX_CFLAGS_COMPILE_FOR_BUILD",
+        "NIX_CFLAGS_COMPILE_BEFORE", "NIX_CFLAGS_LINK_aarch64_unknown_linux_gnu", "NIX_CXXSTDLIB_COMPILE",
+        "NIX_CXXSTDLIB_LINK", "NIX_LDFLAGS", "NIX_LDFLAGS_aarch64_unknown_linux_gnu", "NIX_LDFLAGS_BEFORE",
+        "NIX_LDFLAGS_AFTER", "NIX_LDFLAGS_HARDEN", "NIX_HARDENING_ENABLE", "NIX_DYNAMIC_LINKER",
+        "NIX_ENFORCE_PURITY", "NIX_ENFORCE_NO_NATIVE", "NIX_DONT_SET_RPATH", "NIX_IGNORE_LD_THROUGH_GCC",
+        "NIX_SET_BUILD_ID", "NIX_BUILD_ID_STYLE", "NIX_STORE", "NIX_LINK_TYPE_x86_64_unknown_linux_gnu",
+        "NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu", "NIX_BINTOOLS_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu",
+    ] {
+        assert cc_wrapper_env_name(name)
+    }
+    for name in [
+        "NIX_PATH", "NIX_PROFILES", "NIX_USER_PROFILE_DIR", "NIX_LD", "NIX_LD_LIBRARY_PATH", "NIX_SSL_CERT_FILE",
+        "NIX_DEBUG", "NIX_BUILD_TOP", "NIX_BUILD_CORES", "NIX_CC", "NIX_LDFLAGSX", "NIX_", "LDFLAGS", "MY_NIX_LDFLAGS", "",
+    ] {
+        assert !cc_wrapper_env_name(name)
+    }
+    provide { std.os.Libc } {
+        let saved = cc_wrapper_env()
+        for (name, _) in saved { host_unsetenv(name) }
+        defer { for (name, value) in saved.clone() { host_setenv(name, value) } }
+        defer { for name in ["NIX_LDFLAGS", "NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnu", "NIX_HARDENING_ENABLE"] { host_unsetenv(name) } }
+        assert cc_wrapper_env().len() == 0
+        host_setenv("NIX_LDFLAGS", "-rpath /a=b")
+        host_setenv("NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnu", "-DN=1")
+        if std.os.windows() { return }
+        host_setenv("NIX_HARDENING_ENABLE", "")
+        assert cc_wrapper_env() == [
+            ("NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnu", "-DN=1"), ("NIX_HARDENING_ENABLE", ""), ("NIX_LDFLAGS", "-rpath /a=b"),
+        ]
+    }
+}

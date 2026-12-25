@@ -467,6 +467,13 @@ priv fn probe_darwin_ld_toolchain(cc_prog: str, target: Target, macos_sdk: Optio
     Option.Some(tc)
 }
 
+/// The environment half of an ELF recipe key: every variable that steers `clang -###`.
+priv fn elf_lld_env_digest(path_env: str) -> str needs { std.os.Libc } {
+    let parts: Vec<str> = [path_env.clone(), env_text("LIBRARY_PATH"), env_text("COMPILER_PATH"), env_text("GCC_EXEC_PREFIX")]
+    for (name, value) in cc_wrapper_env() { parts.push("$name=$value") }
+    direct_ld_env_digest("blood.elf.lld-env.v4", parts)
+}
+
 /// Resolved driver stamp, derived cache key, and cache path for the ELF `ld.lld` direct-link
 /// recipe cache.
 priv struct ElfLldCacheSlot {
@@ -484,7 +491,7 @@ priv fn elf_lld_cache_slot(
     let extra = if style is .Windows { windows_llvm_dirs() } else { [] }
     let .Some(resolved_cc) = link_resolve_cc_path_in(cc_prog, path_env, extra, style) else { return .None }
     let .Some(stamp) = link_file_stamp(resolved_cc) else { return .None }
-    let env_dig = direct_ld_env_digest("blood.elf.lld-env.v3", [path_env.clone(), env_text("LIBRARY_PATH"), env_text("COMPILER_PATH"), env_text("GCC_EXEC_PREFIX")])
+    let env_dig = elf_lld_env_digest(path_env)
     let key = direct_ld_cache_key(ELF_LLD_CACHE_VERSION, target, stamp, link_lld_tag(lld), env_dig)
     let cache_path = direct_ld_cache_path(cache_dir, ELF_LLD_CACHE_VERSION, target)
     .Some(ElfLldCacheSlot { resolved_cc, stamp, key, cache_path })

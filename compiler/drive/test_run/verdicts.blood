@@ -588,7 +588,8 @@ priv fn verdict_env_key_wanted(normalized_name: str, scope: VerdictEnvScope, cas
         verdict_name_in(blood.emit.NATIVE_INCLUDE_ENV, normalized_name, case_mode) ||
         verdict_name_in(blood.emit.NATIVE_LINK_RAW_ENV, normalized_name, case_mode) ||
         verdict_name_in(BUILD_PRODUCT_ENV_KNOBS, normalized_name, case_mode) ||
-        verdict_name_in(K2_VERDICT_TOOLCHAIN_ENV, normalized_name, case_mode)
+        verdict_name_in(K2_VERDICT_TOOLCHAIN_ENV, normalized_name, case_mode) ||
+        blood.drive_core.cc_wrapper_env_name(normalized_name)
     )
 }
 
@@ -615,9 +616,9 @@ priv fn verdict_env_row(entry: str, scope: VerdictEnvScope, case_mode: std.sys.E
 /// [[verdict_blood_env]] (dropping empty values because `env_text` and `host_set_knob` treat them
 /// as unset), and for `.Native` also native-only `BLOOD_*` knobs (including
 /// `BUILD_PRODUCT_ENV_KNOBS` and Apple SDK overrides), the native C/ObjC include and link
-/// variables (`NATIVE_INCLUDE_ENV`, `NATIVE_LINK_RAW_ENV`), non-`BLOOD_*` host build knobs, and
-/// [[K2_VERDICT_TOOLCHAIN_ENV]] (`CC`, `CFLAGS`, `LDFLAGS`, `CLANG_NO_DEFAULT_CONFIG`), in name
-/// order. Keys follow `std.sys.EnvCase.host()` (ASCII-uppercased
+/// variables (`NATIVE_INCLUDE_ENV`, `NATIVE_LINK_RAW_ENV`), non-`BLOOD_*` host build knobs,
+/// [[K2_VERDICT_TOOLCHAIN_ENV]] (`CC`, `CFLAGS`, `LDFLAGS`, `CLANG_NO_DEFAULT_CONFIG`), and the Nix
+/// compiler wrapper's variables ([[blood.drive_core.cc_wrapper_env_name]]), in name order. Keys follow `std.sys.EnvCase.host()` (ASCII-uppercased
 /// on Windows before classification and packing, exact on POSIX). Empty values on non-`BLOOD_*`
 /// native variables (such as `TZ=""` and `SOURCE_DATE_EPOCH=""`) stay as `(name, "")` so set-empty
 /// hashes distinctly from unset (matching `build_product_base`, `build_fast_env`, and native link

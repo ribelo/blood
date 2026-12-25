@@ -1746,3 +1746,50 @@ test "np_memo_stat updates existing entries in place, serves hits without re-sta
         assert missing_err
     }
 }
+
+/// Every key and proof over a compile or link result, under the live environment.
+priv fn nix_env_keys() -> Option<Vec<str>> needs { std.os.Libc } {
+    let cc = CcIdentity { version: "clang-21", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+    let plan = NativePlan { objs_dir: "/objs", cc_path: "clang", cc: cc.clone() }
+    let hdr = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let mem = blood.drive_core.mem_files()
+    let proof = prove_native_inputs(NativeLinkSpec {}, .Test, .Executable, "", "/objs", "clang", cc, mut mem) ?? return .None
+    .Some([
+        native_dep_cache_path(plan, "c.c", "", [], b"int x;"),
+        native_job_key(cc, "", [], [], np_env_inc(), "c.c", "", b"int x;", hdr).hex(),
+        proof.input_digest.hex(),
+        x64_linker_env_tag(),
+        cc_version_with_wrapper_env("clang-21", blood.drive_core.cc_wrapper_env()),
+    ])
+}
+
+test "native objects, depfiles and link proofs bind the Nix wrapper environment" {
+    if std.os.windows() { return }
+    provide { std.os.Libc } {
+        let saved = blood.drive_core.cc_wrapper_env()
+        for (name, _) in saved { blood.drive_core.host_unsetenv(name) }
+        defer { for (name, value) in saved.clone() { blood.drive_core.host_setenv(name, value) } }
+        let .Some(clean) = nix_env_keys() else { return assert false }
+        assert clean[4] == "clang-21"
+        for name in [
+            "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnu", "NIX_LDFLAGS",
+            "NIX_LDFLAGS_x86_64_unknown_linux_gnu", "NIX_HARDENING_ENABLE", "NIX_HARDENING_ENABLE_x86_64_unknown_linux_gnu",
+        ] {
+            defer { blood.drive_core.host_unsetenv(name) }
+            blood.drive_core.host_setenv(name, "a")
+            let .Some(a) = nix_env_keys() else { return assert false }
+            let .Some(again) = nix_env_keys() else { return assert false }
+            let a_env = np_env_inc()
+            blood.drive_core.host_setenv(name, "b")
+            let .Some(b) = nix_env_keys() else { return assert false }
+            assert a == again
+            assert !lp_env_inc_eq(a_env, np_env_inc())
+            for i in 0..clean.len() { assert a[i] != clean[i] && b[i] != clean[i] && a[i] != b[i] }
+        }
+        // A variable no wrapper reads leaves every key alone.
+        let old_path = blood.drive_core.env_text("NIX_PATH")
+        defer { if old_path == "" { blood.drive_core.host_unsetenv("NIX_PATH") } else { blood.drive_core.host_setenv("NIX_PATH", old_path) } }
+        blood.drive_core.host_setenv("NIX_PATH", "nixpkgs=/elsewhere")
+        assert nix_env_keys() == .Some(clean)
+    }
+}

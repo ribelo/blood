@@ -5783,26 +5783,26 @@ test "native_push_identity_fields preserves exact native_job_key and native_dep_
             native_field(mut expected_obj, "incdirs:2")
             native_field(mut expected_obj, "/inc/a")
             native_field(mut expected_obj, "/inc/b")
-            native_field(mut expected_obj, "incenv:1")
+            native_field(mut expected_obj, "env:1")
             native_field(mut expected_obj, "SDKROOT")
             native_field_bytes(mut expected_obj, b"/sdk")
             native_field(mut expected_obj, "srcpath:pkg/k.c")
             native_field_bytes(mut expected_obj, src.view_of())
             native_field(mut expected_obj, hdr.hex())
             let got_obj = native_job_key(cc, target_flag, flags, inc, env_inc, "pkg/k.c", c_drv, src.view_of(), hdr)
-            assert got_obj.eq(blood.digest("blood.native.obj.v4", expected_obj.view_of()))
+            assert got_obj.eq(blood.digest("blood.native.obj.v5", expected_obj.view_of()))
 
             native_field(mut expected_dep, "/inc/a")
             native_field(mut expected_dep, "/inc/b")
-            for name in NATIVE_INCLUDE_ENV {
-                match provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(name) } {
-                    .Some(v) => { expected_dep.push_byte(1); native_field_bytes(mut expected_dep, v.view_of()) }
-                    .None => expected_dep.push_byte(0)
-                }
+            let live_env = np_env_inc()
+            native_field(mut expected_dep, "env:${live_env.len()}")
+            for (name, value) in live_env {
+                native_field(mut expected_dep, name)
+                native_field_bytes(mut expected_dep, value.view_of())
             }
             native_field(mut expected_dep, "pkg/k.c")
             native_field_bytes(mut expected_dep, src.view_of())
-            let want_dep = "/objs/c${blood.digest("blood.native.dep.v6", expected_dep.view_of()).hex()}.d"
+            let want_dep = "/objs/c${blood.digest("blood.native.dep.v7", expected_dep.view_of()).hex()}.d"
             assert native_dep_cache_path(plan, "pkg/k.c", c_drv, flags, src.view_of()) == want_dep
         }
     }

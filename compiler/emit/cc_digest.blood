@@ -226,7 +226,15 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     if target_info is .Some(pt) && pt.os() is compiler.TargetOsKind.MacOs {
         flags = blood.drive_core.cc_flags_with_apple_sysroot(move flags, blood.drive_core.macos_link_sdk_for(eff_cc))
     }
-    CcIdentity { version, target: norm, flags }
+    CcIdentity { version: cc_version_with_wrapper_env(version, blood.drive_core.cc_wrapper_env()), target: norm, flags }
+}
+
+/// `version` with a digest of the Nix wrapper's flag variables, which reach a `.ll` compile
+/// (`-fPIC`, `-march`) without entering `CcIdentity.flags`; unchanged when `env` is empty.
+priv fn cc_version_with_wrapper_env(version: str, env: Vec<(str, str)>) -> str {
+    if env.len() == 0 { return version.clone() }
+    let id = blood_core.input_digest(blood_core.packed(env).view_of())
+    "$version\nwrapper-env:${std.text.to_hex(blood_core.packed(id))}"
 }
 
 priv fn emit_cc_digest_clang_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {

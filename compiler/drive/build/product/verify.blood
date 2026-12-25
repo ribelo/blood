@@ -37,7 +37,8 @@ fn build_fast_env() -> blood_core.ContentDigest needs { std.os.Libc } {
         bind.Pack.pack(set, mut raw.items)
         bind.Pack.pack(blood.drive_core.env_text(name), mut raw.items)
     }
-    blood_core.digest("b2.drive.artifact-fast-env.v1", raw)
+    bind.Pack.pack(blood.drive_core.cc_wrapper_env(), mut raw.items)
+    blood_core.digest("blood.drive.artifact-fast-env.v2", raw)
 }
 
 /// `stat` following links: `.Some(.Some)` for a present path, `.Some(.None)` for an absent one

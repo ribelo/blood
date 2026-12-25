@@ -237,6 +237,8 @@ priv fn dev_stream_for<R: bind.Pack, S: bind.Pack>(roots: R, purpose: blood.driv
     }
     if x64 {
         bind.Pack.pack(x64_linker_env_tag(), mut req.items)
+    } else {
+        bind.Pack.pack(blood.drive_core.cc_wrapper_env(), mut req.items)
     }
     bind.Pack.pack(opts.host_cache, mut req.items)
     bind.Pack.pack(opts.host_cache_access is .ReadOnly, mut req.items)

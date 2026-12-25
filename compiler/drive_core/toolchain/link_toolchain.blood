@@ -425,6 +425,60 @@ pub fn cc_scrubbed_env() -> Vec<str> needs { std.os.Libc } {
     out
 }
 
+/// Environment inputs of the Nix `cc-wrapper` and `bintools-wrapper` scripts that can change what a
+/// compile or link writes. The wrappers read each name bare, with a role suffix (`_FOR_BUILD`,
+/// `_FOR_TARGET`), and with a platform suffix (`_x86_64_unknown_linux_gnu`), and
+/// [[cc_wrapper_env_name]] matches all of them, so `NIX_LDFLAGS` also covers `NIX_LDFLAGS_BEFORE`.
+/// `NIX_STORE` decides which library dirs become an `-rpath`. Left out: `NIX_DEBUG` and the
+/// response-file switches (no output change), the Ada and Fortran flags, and `NIX_BUILD_TOP`, a
+/// fresh temp dir in every `nix-shell` that only relaxes the `NIX_ENFORCE_PURITY` path filter.
+/// Keep sorted in ASCII order.
+priv const CC_WRAPPER_ENV: [str; 19] = [
+    "NIX_BINTOOLS_WRAPPER_FLAGS_SET",
+    "NIX_BINTOOLS_WRAPPER_TARGET",
+    "NIX_BUILD_ID_STYLE",
+    "NIX_CC_WRAPPER_FLAGS_SET",
+    "NIX_CC_WRAPPER_TARGET",
+    "NIX_CFLAGS_COMPILE",
+    "NIX_CFLAGS_LINK",
+    "NIX_CXXSTDLIB_COMPILE",
+    "NIX_CXXSTDLIB_LINK",
+    "NIX_DONT_SET_RPATH",
+    "NIX_DYNAMIC_LINKER",
+    "NIX_ENFORCE_NO_NATIVE",
+    "NIX_ENFORCE_PURITY",
+    "NIX_HARDENING_ENABLE",
+    "NIX_IGNORE_LD_THROUGH_GCC",
+    "NIX_LDFLAGS",
+    "NIX_LINK_TYPE",
+    "NIX_SET_BUILD_ID",
+    "NIX_STORE",
+]
+
+/// Whether `name` is a [[CC_WRAPPER_ENV]] variable, bare or with a `_` suffix.
+pub fn cc_wrapper_env_name(name: str) -> bool {
+    if !name.starts_with("NIX_") { return false }
+    for stem in CC_WRAPPER_ENV {
+        if name.starts_with(stem) && (name.len() == stem.len() || name.byte(stem.len()) == '_') { return true }
+    }
+    false
+}
+
+/// The [[cc_wrapper_env_name]] variables set now, as `(name, value)` in name order: what a Nix
+/// compiler wrapper adds to a command line behind Blood's back, so every key over a compile or
+/// link result binds it. Empty wherever no Nix build environment is active.
+pub fn cc_wrapper_env() -> Vec<(str, str)> needs { std.os.Libc } {
+    let out: Vec<(str, str)> = []
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    for e in inherited {
+        if !e.starts_with("NIX_") { continue }
+        let .Ok(at) = (try std.text.find_from(e, "=", 0)) else { continue }
+        if cc_wrapper_env_name(e[0..at]) { out.push((e[0..at].clone(), e[at + 1..e.len()].clone())) }
+    }
+    out.sort_by(|a: (str, str), b: (str, str)| -> Ordering { a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    out
+}
+
 /// Whether `cc_path` is a bare default Clang spelling: empty, `clang`, `clang.exe`, or `/usr/bin/clang`.
 priv fn cc_is_bare_default(cc_path: str) -> bool {
     cc_path == "" || cc_path == "clang" || ascii_eq_ignore_case(cc_path, "clang.exe") || cc_path == "/usr/bin/clang"

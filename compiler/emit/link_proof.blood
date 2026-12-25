@@ -61,7 +61,7 @@ pub enum NativeBuildProof.InitSections {
 }
 
 priv const OUTPUT_FILE_DOMAIN: str = "b2.output.file.v1"
-priv const NATIVE_INPUTS_DOMAIN: str = "blood.native.inputs.v5"
+priv const NATIVE_INPUTS_DOMAIN: str = "blood.native.inputs.v6"
 priv const NATIVE_SPEC_DOMAIN: str = "b2.native.spec.v2"
 priv const OUTPUT_READ_CHUNK: u64 = 262_144
 
@@ -255,18 +255,12 @@ priv fn lp_vec_u8_opt_eq_bytes(a: Option<Vec<u8>>, b: Option<std.bytes.Bytes>) -
     }
 }
 
-/// Verify that the live preprocessor environment (`SOURCE_DATE_EPOCH`, `NATIVE_INCLUDE_ENV`, and
+/// Verify that the live compile environment (`SOURCE_DATE_EPOCH`, `np_env_inc`, and
 /// active-`__TIMESTAMP__` `TZ`) still matches what `p` proved.
 pub fn proof_env_holds(p: NativeBuildProof) -> bool needs { std.os.Libc } {
     provide { std.sys.SystemEnv } {
         if !lp_bytes_opt_eq(p.epoch, std.sys.Env.var_bytes("SOURCE_DATE_EPOCH")) { return false }
-        let now_env_inc: Vec<(str, std.bytes.Bytes)> = []
-        for ename in NATIVE_INCLUDE_ENV {
-            if std.sys.Env.var_bytes(ename) is .Some(eb) {
-                now_env_inc.push((ename.clone(), eb))
-            }
-        }
-        if !lp_env_inc_eq(p.env_inc, now_env_inc) { return false }
+        if !lp_env_inc_eq(p.env_inc, np_env_inc()) { return false }
         if p.has_active_timestamp && !lp_vec_u8_opt_eq_bytes(p.tz_env, std.sys.Env.var_bytes("TZ")) {
             return false
         }
@@ -473,7 +467,7 @@ priv fn lp_check_proof_reuse(
 
 /// Verify that `proof` matches `(spec, plan, objs_dir, cc_path, cc)` AND that every proved source,
 /// header, `#pragma once` 128-bit `FileId`, `__TIMESTAMP__` mtime + `TZ`, `..` depfile resolution,
-/// `.o` + `.o.rcpt` digest, watched search directory, `SOURCE_DATE_EPOCH`, and `NATIVE_INCLUDE_ENV`
+/// `.o` + `.o.rcpt` digest, watched search directory, `SOURCE_DATE_EPOCH`, and `np_env_inc`
 /// entry is unchanged on `disk` (zero C-preprocessor header re-scans!).
 priv fn lp_can_reuse_proof_jobs(
     p: NativeBuildProof,

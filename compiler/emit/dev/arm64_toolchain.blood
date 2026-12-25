@@ -17,6 +17,7 @@ priv struct DevCompileEnv {
     priv gcc_exec_prefix: Option<Vec<u8>>
     priv clang_no_default_config: Option<Vec<u8>>
     priv clang_config_path: Option<Vec<u8>>
+    priv wrapper: Vec<(str, str)> = []
 }
 
 /// All raw toolchain environment variables bound into `dev_arm64` provider cache keys.
@@ -146,7 +147,8 @@ priv fn dev_arm64_to_bytes(raw: Option<Vec<u8>>) -> Option<std.bytes.Bytes> {
     }
 }
 
-/// Capture the 8 toolchain environment variables verbatim via [[blood.drive_core.env_bytes]].
+/// Capture the 8 toolchain environment variables verbatim via [[blood.drive_core.env_bytes]], and
+/// the Nix wrapper's through [[blood.drive_core.cc_wrapper_env]].
 priv fn dev_arm64_capture_env() -> DevToolchainEnv needs { std.os.Libc } {
     DevToolchainEnv {
         compile: DevCompileEnv {
@@ -157,6 +159,7 @@ priv fn dev_arm64_capture_env() -> DevToolchainEnv needs { std.os.Libc } {
             gcc_exec_prefix: dev_arm64_env_var("GCC_EXEC_PREFIX"),
             clang_no_default_config: dev_arm64_env_var("CLANG_NO_DEFAULT_CONFIG"),
             clang_config_path: dev_arm64_env_var("CLANG_CONFIG_PATH"),
+            wrapper: blood.drive_core.cc_wrapper_env(),
         },
         library_path: dev_arm64_env_var("LIBRARY_PATH"),
     }
