@@ -1610,6 +1610,233 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
     }
 }
 
+test "text copied in one Wayland window pastes in another of the same app, and text another app copied since wins" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static LinuxShell a = { .kind = UI_SURFACE_WAYLAND, .wake_fds = { -1, -1 } };
+static LinuxShell b = { .kind = UI_SURFACE_WAYLAND, .wake_fds = { -1, -1 } };
+
+// Each window has its own connection. No thread answers for them, as when one thread runs both.
+static int connect_window(LinuxShell *s) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pthread_mutex_init(&s->mu, NULL);
+    s->wl_dpy = wl_display_connect_to_fd(sv[0]);
+    s->wl_reg = wl_display_get_registry(s->wl_dpy);
+    WlClipState *cs = wl_clip_acquire(s);
+    cs->mgr = wl_registry_bind(s->wl_reg, 1, &wl_data_device_manager_interface, 2);
+    cs->mgr_ver = 2u;
+    s->wl_seat = wl_registry_bind(s->wl_reg, 2, &wl_seat_interface, 5);
+    wl_clip_ensure_device(s);
+    wl_clip_set_serial(s, 7u);
+    return sv[1];
+}
+
+static bool sent(const char *wire, size_t n, const char *text) {
+    size_t len = strlen(text);
+    for (size_t i = 0u; i + len <= n; i++) if (memcmp(wire + i, text, len) == 0) return true;
+    return false;
+}
+
+// The compositor names the current selection to the window with focus.
+static void select_offer(LinuxShell *s, const char *mark) {
+    WlClipState *cs = wl_clip_find(s);
+    struct wl_data_offer *offer = (struct wl_data_offer *)wl_proxy_create((struct wl_proxy *)cs->dev, &wl_data_offer_interface);
+    wl_clip_dd_l.data_offer(cs, cs->dev, offer);
+    wl_clip_offer_l.offer(cs, offer, "text/plain;charset=utf-8");
+    if (mark) wl_clip_offer_l.offer(cs, offer, mark);
+    wl_clip_dd_l.selection(cs, cs->dev, offer);
+}
+
+// Another app: takes the pipe a read sends and answers on it.
+static void *answer(void *arg) {
+    int sock = *(int *)arg;
+    for (;;) {
+        char data[4096], ctl[CMSG_SPACE(sizeof(int) * 4u)];
+        struct iovec iov = { data, sizeof(data) };
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+        if (recvmsg(sock, &msg, 0) <= 0) return NULL;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        if (!c) continue;
+        int fd;
+        memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+        assert(write(fd, "from ext", 8) == 8);
+        close(fd);
+        return NULL;
+    }
+}
+
+static void reads(LinuxShell *s, const char *want) {
+    uint8_t out[32] = { 0 };
+    size_t n = strlen(want);
+    assert(wayland_clipboard_read(s, NULL, 0) == n);
+    assert(wayland_clipboard_read(s, out, sizeof(out)) == n && memcmp(out, want, n) == 0 && !s->dead);
+}
+
+int main(void) {
+    int pa = connect_window(&a), pb = connect_window(&b);
+    WlClipState *ca = wl_clip_find(&a);
+
+    // The offered mark reaches the compositor, and leads the other window straight to the text.
+    assert(wayland_clipboard_write(&a, (const uint8_t *)"from A", 6) == 1u);
+    char first[WL_CLIP_MARK_CAP], wire[4096];
+    memcpy(first, ca->mark, sizeof(first));
+    ssize_t wn = recv(pa, wire, sizeof(wire), 0);
+    assert(first[0] != '\0' && wn > 0 && sent(wire, (size_t)wn, first));
+    select_offer(&b, first);
+    reads(&b, "from A");
+    uint8_t small[2] = { 9u, 9u };
+    assert(wayland_clipboard_read(&b, small, 2) == 0u && small[0] == 9u);
+
+    // Each write is its own source: an older mark does not lead to newer text.
+    assert(wayland_clipboard_write(&a, (const uint8_t *)"again", 5) == 1u);
+    assert(strcmp(first, ca->mark) != 0);
+    uint64_t n = 0u;
+    assert(!wl_clip_copy_marked(first, NULL, 0u, &n));
+    select_offer(&b, ca->mark);
+    reads(&b, "again");
+
+    // Another app copies, and A has yet to read that it lost the selection: B gets the new text.
+    select_offer(&b, NULL);
+    assert(ca->owns_sel && ca->len == 5u);
+    pthread_t ext;
+    assert(pthread_create(&ext, NULL, answer, &pb) == 0);
+    uint8_t out[32] = { 0 };
+    assert(wayland_clipboard_read(&b, out, sizeof(out)) == 8u && memcmp(out, "from ext", 8) == 0);
+    assert(pthread_join(ext, NULL) == 0);
+
+    // Losing the selection, clearing it and closing the window each end the mark with the text.
+    char mark[WL_CLIP_MARK_CAP];
+    memcpy(mark, ca->mark, sizeof(mark));
+    wl_clip_ds_l.cancelled(ca, ca->src);
+    assert(!wl_clip_copy_marked(mark, NULL, 0u, &n) && !ca->buf);
+    assert(wayland_clipboard_write(&a, (const uint8_t *)"x", 1) == 1u);
+    memcpy(mark, ca->mark, sizeof(mark));
+    assert(wayland_clipboard_write(&a, NULL, 0) == 1u && !wl_clip_copy_marked(mark, NULL, 0u, &n));
+    assert(wayland_clipboard_write(&a, (const uint8_t *)"last", 4) == 1u);
+    memcpy(mark, ca->mark, sizeof(mark));
+    select_offer(&b, mark);
+    reads(&b, "last");
+    wl_clip_release(&a);
+    assert(!wl_clip_copy_marked(mark, NULL, 0u, &n) && !wl_clip_copy_marked("", NULL, 0u, &n));
+
+    wl_clip_release(&b);
+    LinuxShell *both[2] = { &a, &b };
+    for (int i = 0; i < 2; i++) {
+        wl_seat_destroy(both[i]->wl_seat);
+        wl_registry_destroy(both[i]->wl_reg);
+        wl_display_disconnect(both[i]->wl_dpy);
+        pthread_mutex_destroy(&both[i]->mu);
+    }
+    close(pa);
+    close(pb);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "text copied in one X11 window pastes in another of the same app, and text another app copied since wins" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+// The server's side of CLIPBOARD, shared by every connection.
+static xcb_window_t selection_owner;
+static int converts;
+static xcb_generic_event_t *queued;
+int xcb_connection_has_error(xcb_connection_t *) { return 0; }
+int xcb_flush(xcb_connection_t *) { return 1; }
+int xcb_get_file_descriptor(xcb_connection_t *) { return -1; }
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
+    xcb_generic_event_t *ev = queued;
+    queued = NULL;
+    return ev;
+}
+xcb_void_cookie_t xcb_set_selection_owner(xcb_connection_t *, xcb_window_t w, xcb_atom_t, xcb_timestamp_t) {
+    selection_owner = w;
+    return (xcb_void_cookie_t){ 0 };
+}
+xcb_get_selection_owner_cookie_t xcb_get_selection_owner(xcb_connection_t *, xcb_atom_t) {
+    return (xcb_get_selection_owner_cookie_t){ 0 };
+}
+xcb_get_selection_owner_reply_t *xcb_get_selection_owner_reply(
+    xcb_connection_t *, xcb_get_selection_owner_cookie_t, xcb_generic_error_t **
+) {
+    xcb_get_selection_owner_reply_t *r = calloc(1, sizeof(*r));
+    assert(r);
+    r->owner = selection_owner;
+    return r;
+}
+xcb_void_cookie_t xcb_delete_property(xcb_connection_t *, xcb_window_t, xcb_atom_t) { return (xcb_void_cookie_t){ 0 }; }
+// Another app refuses every target at once.
+xcb_void_cookie_t xcb_convert_selection(xcb_connection_t *, xcb_window_t w, xcb_atom_t sel, xcb_atom_t target, xcb_atom_t, xcb_timestamp_t) {
+    converts++;
+    xcb_selection_notify_event_t *sn = calloc(1, sizeof(xcb_generic_event_t));
+    assert(sn && !queued);
+    *sn = (xcb_selection_notify_event_t){ .response_type = XCB_SELECTION_NOTIFY, .requestor = w, .selection = sel, .target = target };
+    queued = (xcb_generic_event_t *)sn;
+    return (xcb_void_cookie_t){ 0 };
+}
+
+static LinuxShell a = { .kind = UI_SURFACE_XCB, .xwin = 11u, .wake_fds = { -1, -1 } };
+static LinuxShell b = { .kind = UI_SURFACE_XCB, .xwin = 22u, .wake_fds = { -1, -1 } };
+
+static void open_window(LinuxShell *s) {
+    s->xcb = (xcb_connection_t *)s;
+    pthread_mutex_init(&s->mu, NULL);
+    X11ClipState *cs = x11_clip_acquire(s);
+    cs->atom_clipboard = 100u;
+    cs->atom_utf8 = 101u;
+    cs->atom_prop = 102u;
+}
+
+int main(void) {
+    open_window(&a);
+    open_window(&b);
+    uint8_t out[32] = { 0 };
+
+    // B takes A's text from this process: a conversion would wait on A, which this thread serves.
+    assert(x11_clipboard_write(&a, (const uint8_t *)"from A", 6) == 1u);
+    assert(x11_clipboard_read(&b, NULL, 0) == 6u);
+    assert(x11_clipboard_read(&b, out, sizeof(out)) == 6u && memcmp(out, "from A", 6) == 0 && converts == 0);
+    assert(x11_clipboard_write(&b, (const uint8_t *)"from B", 6) == 1u);
+    x11_clip_find(&a)->owns_sel = false;
+    assert(x11_clipboard_read(&a, out, sizeof(out)) == 6u && memcmp(out, "from B", 6) == 0 && converts == 0);
+
+    // Another app owns the selection, and A has yet to read its SelectionClear: A's text is stale.
+    assert(x11_clipboard_write(&a, (const uint8_t *)"from A", 6) == 1u);
+    x11_clip_find(&b)->owns_sel = false;
+    selection_owner = 33u;
+    assert(x11_clip_find(&a)->owns_sel && x11_clipboard_read(&b, out, sizeof(out)) == 0u && converts > 0);
+
+    // A closed window leaves no text behind.
+    selection_owner = a.xwin;
+    uint64_t n = 0u;
+    assert(x11_clip_copy_owner(a.xwin, NULL, 0u, &n) && n == 6u);
+    x11_clip_release(&a);
+    assert(!x11_clip_copy_owner(a.xwin, NULL, 0u, &n));
+
+    x11_clip_release(&b);
+    pthread_mutex_destroy(&a.mu);
+    pthread_mutex_destroy(&b.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux text_linux shapes wrapped paragraphs past 4096 glyphs without truncation" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

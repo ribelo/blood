@@ -166,7 +166,7 @@ typedef struct X11ClipState {
     xcb_atom_t        atom_text_plain;
     xcb_atom_t        atom_prop;
     xcb_atom_t        atom_incr;
-    uint8_t          *buf;
+    uint8_t          *buf; // buf and len change under g_x11_clip_mu: other windows read them
     size_t            len;
     bool              owns_sel;
     bool              has_local;
@@ -234,6 +234,16 @@ static void x11_clip_release(const LinuxShell *s) {
     pthread_mutex_unlock(&g_x11_clip_mu);
 }
 
+// Replaces the text this window serves; the caller frees the old one.
+static uint8_t *x11_clip_swap_buf(X11ClipState *cs, uint8_t *buf, size_t len) {
+    pthread_mutex_lock(&g_x11_clip_mu);
+    uint8_t *old = cs->buf;
+    cs->buf = buf;
+    cs->len = len;
+    pthread_mutex_unlock(&g_x11_clip_mu);
+    return old;
+}
+
 static void x11_clip_clear_pend(X11ClipState *cs) {
     free(cs->pend);
     cs->pend = NULL;
@@ -248,6 +258,21 @@ static uint64_t x11_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out,
     memcpy(out, src, slen);
     if ((uint64_t)slen < cap) out[slen] = 0u;
     return (uint64_t)slen;
+}
+
+// Reads the text of the window of this process that the server names as owner. Converting the
+// selection would block the thread that has to answer the request.
+static bool x11_clip_copy_owner(xcb_window_t owner_win, uint8_t *out, uint64_t cap, uint64_t *n) {
+    bool found = false;
+    pthread_mutex_lock(&g_x11_clip_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS && !found; i++) {
+        const X11ClipState *cs = &g_x11_clip[i];
+        if (!cs->owner || cs->owner->xwin != owner_win) continue;
+        *n = x11_clip_copy_out(cs->buf, cs->len, out, cap);
+        found = true;
+    }
+    pthread_mutex_unlock(&g_x11_clip_mu);
+    return found;
 }
 
 static bool x11_clip_append(X11ClipState *cs, const uint8_t *src, size_t n) {
@@ -1380,9 +1405,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             if (cs && cs->atom_clipboard != XCB_ATOM_NONE && sc->selection == cs->atom_clipboard) {
                 cs->owns_sel = false;
                 cs->has_local = false;
-                free(cs->buf);
-                cs->buf = NULL;
-                cs->len = 0u;
+                free(x11_clip_swap_buf(cs, NULL, 0u));
                 x11_clip_clear_pend(cs);
             }
         } else if (type == XCB_SELECTION_REQUEST) {
@@ -1470,10 +1493,10 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
     X11ClipState *cs = x11_clip_find(s);
     if (!cs) return 0uLL;
     if (len == 0u) {
-        ui_linux_scrub(cs->buf, cs->len);
-        free(cs->buf);
-        cs->buf = NULL;
-        cs->len = 0u;
+        size_t old_len = cs->len;
+        uint8_t *old_buf = x11_clip_swap_buf(cs, NULL, 0u);
+        ui_linux_scrub(old_buf, old_len);
+        free(old_buf);
         cs->has_local = false;
         cs->owns_sel = false;
         x11_clip_clear_pend(cs);
@@ -1488,9 +1511,7 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
     uint8_t *dup = malloc(len);
     if (!dup) return 0uLL;
     memcpy(dup, text, len);
-    free(cs->buf);
-    cs->buf = dup;
-    cs->len = len;
+    free(x11_clip_swap_buf(cs, dup, len));
     cs->has_local = true;
     cs->owns_sel = false;
     x11_clip_clear_pend(cs);
@@ -1537,10 +1558,10 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
     if (cs->has_local) {
         cs->has_local = false;
-        free(cs->buf);
-        cs->buf = NULL;
-        cs->len = 0u;
+        free(x11_clip_swap_buf(cs, NULL, 0u));
     }
+    uint64_t owner_n = 0uLL;
+    if (x11_clip_copy_owner(owner_win, out, cap, &owner_n)) return owner_n;
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
     int xfd = xcb_get_file_descriptor(s->xcb);
     for (uint32_t ti = 0u; ti < 3u; ti++) {
