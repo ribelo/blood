@@ -1610,6 +1610,173 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
     }
 }
 
+test "a Wayland copy reaches a busy reader whole, a busy owner's paste arrives, and a frozen peer cannot hang the window" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
+
+static void nap(uint64_t ms) {
+    struct timespec t = { .tv_sec = (time_t)(ms / 1000u), .tv_nsec = (long)(ms % 1000u) * 1000000L };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+}
+static uint64_t since_ms(uint64_t t0) { return (mono_ns() - t0) / 1000000uLL; }
+
+// Another app pasting our copy: busy at first, then one chunk per pause until the pipe ends.
+typedef struct { int fd; uint64_t first_ms, pause_ms; size_t chunk, got; bool same; } Reader;
+static uint8_t copied[1000000];
+static void *read_copy(void *p) {
+    Reader *r = p;
+    static uint8_t buf[65536];
+    nap(r->first_ms);
+    for (;;) {
+        ssize_t n = read(r->fd, buf, r->chunk);
+        if (n <= 0) break;
+        if (memcmp(buf, copied + r->got, (size_t)n) != 0) r->same = false;
+        r->got += (size_t)n;
+        nap(r->pause_ms);
+    }
+    close(r->fd);
+    return NULL;
+}
+// Returns how long the send held the window's thread.
+static uint64_t send_to(Reader *r) {
+    int fds[2];
+    pthread_t th;
+    assert(pipe(fds) == 0);
+    r->fd = fds[0];
+    r->same = true;
+    assert(pthread_create(&th, NULL, read_copy, r) == 0);
+    uint64_t t0 = mono_ns();
+    wl_clip_write_fd(fds[1], copied, sizeof(copied));
+    uint64_t took = since_ms(t0);
+    close(fds[1]);
+    assert(pthread_join(th, NULL) == 0 && r->same);
+    return took;
+}
+
+static void writes(void) {
+    for (size_t i = 0u; i < sizeof(copied); i++) copied[i] = (uint8_t)('a' + i % 23u);
+    const Reader patient[] = {
+        { .chunk = 65536u },
+        { .first_ms = 80u, .chunk = 65536u },
+        { .first_ms = 300u, .chunk = 65536u },
+        { .pause_ms = 50u, .chunk = 65536u }, // slower in all than one stall may last
+    };
+    for (size_t i = 0u; i < sizeof(patient) / sizeof(patient[0]); i++) {
+        Reader r = patient[i];
+        (void)send_to(&r);
+        assert(r.got == sizeof(copied));
+    }
+    // A reader that trickles is given up on in the end.
+    Reader slow = { .pause_ms = 100u, .chunk = 4096u };
+    int fds[2];
+    pthread_t th;
+    assert(pipe(fds) == 0);
+    slow.fd = fds[0];
+    slow.same = true;
+    assert(pthread_create(&th, NULL, read_copy, &slow) == 0);
+    uint64_t t0 = mono_ns();
+    wl_clip_write_fd(fds[1], copied, sizeof(copied));
+    uint64_t took = since_ms(t0);
+    assert(took >= 1500u && took < 4000u);
+    assert(pthread_cancel(th) == 0 && pthread_join(th, NULL) == 0);
+    close(fds[0]);
+    close(fds[1]);
+    // One that never reads holds the window for one stall only.
+    assert(pipe(fds) == 0);
+    t0 = mono_ns();
+    wl_clip_write_fd(fds[1], copied, sizeof(copied));
+    took = since_ms(t0);
+    assert(took >= 400u && took < 1500u);
+    // One that is gone does not hold it at all, and raises no SIGPIPE.
+    close(fds[0]);
+    t0 = mono_ns();
+    wl_clip_write_fd(fds[1], copied, sizeof(copied));
+    assert(since_ms(t0) < 400u);
+    close(fds[1]);
+}
+
+// The app that owns the selection: it takes the pipe out of the receive request, then answers late.
+typedef struct { int sock; uint64_t first_ms, pause_ms; int chunks; bool hang; int fd; } Owner;
+static void *answer(void *p) {
+    Owner *o = p;
+    char data[256];
+    alignas(struct cmsghdr) char ctl[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+    assert(recvmsg(o->sock, &m, 0) > 0);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    assert(c && c->cmsg_type == SCM_RIGHTS);
+    memcpy(&o->fd, CMSG_DATA(c), sizeof(int));
+    nap(o->first_ms);
+    for (int i = 0; i < o->chunks; i++) {
+        if (write(o->fd, "word ", 5) != 5) break;
+        nap(o->pause_ms);
+    }
+    if (!o->hang) close(o->fd);
+    return NULL;
+}
+static uint64_t paste(Owner *o, uint64_t *took) {
+    pthread_t th;
+    uint8_t out[256];
+    assert(pthread_create(&th, NULL, answer, o) == 0);
+    uint64_t t0 = mono_ns();
+    uint64_t n = wayland_clipboard_read(&s, out, sizeof(out));
+    *took = since_ms(t0);
+    assert(pthread_join(th, NULL) == 0);
+    if (o->hang) close(o->fd);
+    assert(n == 0u || memcmp(out, "word ", 5) == 0);
+    return n;
+}
+
+static void reads(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy);
+    WlClipState *cs = wl_clip_acquire(&s);
+    assert(cs);
+    cs->sel_offer = (struct wl_data_offer *)wl_proxy_create((struct wl_proxy *)s.wl_dpy, &wl_data_offer_interface);
+    assert(cs->sel_offer);
+    memcpy(cs->sel_mime, "text/plain", sizeof("text/plain"));
+    uint64_t took = 0u;
+    Owner prompt = { .sock = sv[1], .chunks = 1 };
+    assert(paste(&prompt, &took) == 5u);
+    // The owner is inside a long frame: past one poll slice, within the 100 ms it is given.
+    Owner busy = { .sock = sv[1], .first_ms = 65u, .chunks = 1 };
+    assert(paste(&busy, &took) == 5u);
+    Owner steady = { .sock = sv[1], .pause_ms = 65u, .chunks = 4 };
+    assert(paste(&steady, &took) == 20u);
+    Owner frozen = { .sock = sv[1], .hang = true };
+    assert(paste(&frozen, &took) == 0u && took >= 80u && took < 400u);
+    Owner stalls = { .sock = sv[1], .chunks = 1, .hang = true };
+    assert(paste(&stalls, &took) == 0u && took >= 80u && took < 400u);
+    Owner endless = { .sock = sv[1], .pause_ms = 40u, .chunks = 20, .hang = true };
+    assert(paste(&endless, &took) == 0u && took >= 400u && took < 800u);
+    Owner dead = { .sock = sv[1] };
+    assert(paste(&dead, &took) == 0u && took < 80u);
+    wl_clip_release(&s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+}
+
+int main(void) {
+    writes();
+    reads();
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux text_linux shapes wrapped paragraphs past 4096 glyphs without truncation" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

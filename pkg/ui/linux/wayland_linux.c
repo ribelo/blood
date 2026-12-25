@@ -57,7 +57,9 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
 #define WL_CLIP_MAX              (4u * 1024u * 1024u)
 #define WL_CLIP_TIMEOUT_NS       100000000uLL
 #define WL_CLIP_HARD_TIMEOUT_NS  500000000uLL
-#define WL_CLIP_WRITE_TIMEOUT_NS 200000000uLL
+// A send blocks the window's thread, so both waits are bounded: a reader that takes nothing, then the whole copy.
+#define WL_CLIP_WRITE_TIMEOUT_NS 500000000uLL
+#define WL_CLIP_WRITE_HARD_TIMEOUT_NS 2000000000uLL
 #define WL_CLIP_PEND_TTL_NS      1000000000uLL
 #define WL_CLIP_MIME_CAP         128u
 #define WL_CLIP_PENDING_CAP      8u
@@ -315,12 +317,16 @@ static void wl_clip_write_fd(int fd, const uint8_t *data, size_t nbytes) {
     bool masked = pthread_sigmask(SIG_BLOCK, &pset, &old_set) == 0;
     bool had_pend = masked && sigpending(&pend_before) == 0 && sigismember(&pend_before, SIGPIPE) == 1;
     bool got_epipe = false;
-    uint64_t deadline = mono_ns() + WL_CLIP_WRITE_TIMEOUT_NS;
+    uint64_t start_ns = mono_ns();
+    uint64_t deadline = start_ns + WL_CLIP_WRITE_TIMEOUT_NS;
+    uint64_t hard_end = start_ns + WL_CLIP_WRITE_HARD_TIMEOUT_NS;
     size_t off = 0u;
     while (off < nbytes) {
         ssize_t wr = write(fd, data + off, nbytes - off);
         if (wr > 0) {
             off += (size_t)wr;
+            uint64_t ext = mono_ns() + WL_CLIP_WRITE_TIMEOUT_NS;
+            deadline = ext < hard_end ? ext : hard_end;
             continue;
         }
         if (wr < 0 && errno == EINTR) continue;
@@ -332,7 +338,7 @@ static void wl_clip_write_fd(int fd, const uint8_t *data, size_t nbytes) {
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
             int pr = poll(&pfd, 1, rem);
             if (pr < 0 && errno == EINTR) continue;
-            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+            if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
             continue;
         }
         if (wr < 0 && errno == EPIPE) got_epipe = true;
@@ -1481,7 +1487,7 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
         struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
         int pr = poll(&pfd, 1, rem);
         if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0) break;
+        if (pr < 0) break;
         if (pfd.revents & (POLLERR | POLLNVAL)) { failed = true; break; }
         if (pfd.revents & (POLLIN | POLLHUP)) {
             bool grew = false;
