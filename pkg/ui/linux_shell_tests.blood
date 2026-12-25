@@ -58,8 +58,8 @@ test "shell_linux.c names every key and modifier the wire's way, so the one deco
         for row in [
             "case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;", "case XKB_KEY_Return: case XKB_KEY_KP_Enter: return 13;",
             "case XKB_KEY_Escape: return 27;", "case XKB_KEY_BackSpace: return 127;", "case XKB_KEY_space: return 32;",
-            "case XKB_KEY_Up: return 0xF700;", "case XKB_KEY_Down: return 0xF701;", "case XKB_KEY_Left: return 0xF702;",
-            "case XKB_KEY_Right: return 0xF703;",
+            "case XKB_KEY_Up: case XKB_KEY_KP_Up: return 0xF700;", "case XKB_KEY_Down: case XKB_KEY_KP_Down: return 0xF701;",
+            "case XKB_KEY_Left: case XKB_KEY_KP_Left: return 0xF702;", "case XKB_KEY_Right: case XKB_KEY_KP_Right: return 0xF703;",
             "case XKB_KEY_Delete: case XKB_KEY_KP_Delete: return 0xF728;",
             "case XKB_KEY_Home: case XKB_KEY_KP_Home: return 0xF729;",
             "case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;",
@@ -70,6 +70,39 @@ test "shell_linux.c names every key and modifier the wire's way, so the one deco
         ] {
             assert c.contains(row)
         }
+    }
+}
+
+test "the keypad's navigation keys send the same Linux key codes as the main ones" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+int main(void) {
+    const struct { xkb_keysym_t pad, key; int32_t code; } rows[] = {
+        { XKB_KEY_KP_Up, XKB_KEY_Up, 0xF700 },
+        { XKB_KEY_KP_Down, XKB_KEY_Down, 0xF701 },
+        { XKB_KEY_KP_Left, XKB_KEY_Left, 0xF702 },
+        { XKB_KEY_KP_Right, XKB_KEY_Right, 0xF703 },
+        { XKB_KEY_KP_Delete, XKB_KEY_Delete, 0xF728 },
+        { XKB_KEY_KP_Home, XKB_KEY_Home, 0xF729 },
+        { XKB_KEY_KP_End, XKB_KEY_End, 0xF72B },
+        { XKB_KEY_KP_Page_Up, XKB_KEY_Page_Up, 0xF72C },
+        { XKB_KEY_KP_Page_Down, XKB_KEY_Page_Down, 0xF72D },
+        { XKB_KEY_KP_Enter, XKB_KEY_Return, 13 },
+    };
+    for (size_t i = 0u; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        assert(named_key_code(rows[i].pad) == rows[i].code && named_key_code(rows[i].key) == rows[i].code);
+    }
+    // With NumLock on the keypad types digits.
+    assert(named_key_code(XKB_KEY_KP_4) == 0);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
     }
 }
 
