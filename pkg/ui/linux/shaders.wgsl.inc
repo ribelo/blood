@@ -89,10 +89,24 @@ fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
     return vec4<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);
 }
 
+// Derive logical point coordinates from the rasterized fragment position instead of the interpolated
+// vertex attribute, so every primitive sharing a pixel center computes the same bit-for-bit `pt` for
+// clipping and sharp rectangle coverage. The target is the viewport in whole pixels, as
+// configure_targets sizes it; one cut short at the device's texture limit keeps the interpolated point.
+fn frag_pt(pos: vec4<f32>, interp: vec2<f32>) -> vec2<f32> {
+    let s = max(u.scale, 1e-4);
+    let vp = max(u.viewport_pt, vec2<f32>(1.0));
+    let want = vp * s;
+    let px = max(floor(want + 0.5), vec2<f32>(1.0));
+    let pt = select((pos.xy * vp) / px, pos.xy / s, px == want);
+    return select(interp, pt, all(abs(pt - interp) * s < vec2<f32>(0.5)));
+}
+
 // Per-instance scissor clip in points: all-zero is none, and one with no area hides the instance.
+// Half-open [x0, x1) x [y0, y1) prevents double-blending or 1px gaps at fractional-scale edges.
 fn clipped(c: vec4<f32>, pt: vec2<f32>) -> bool {
     if (all(c == vec4<f32>(0.0))) { return false; }
-    return !(c.z > 0.0) || !(c.w > 0.0) || pt.x < c.x || pt.x > c.x + c.z || pt.y < c.y || pt.y > c.y + c.w;
+    return !(c.z > 0.0) || !(c.w > 0.0) || pt.x < c.x || pt.x >= c.x + c.z || pt.y < c.y || pt.y >= c.y + c.w;
 }
 
 // Exact 4-corner CSG intersection clip coverage in [0, 1].
@@ -115,7 +129,7 @@ fn clip_coverage(cr: ClipRect, pt: vec2<f32>, aa: f32) -> f32 {
     let br = select(0.0, cr.radii.z, cr.radii.z > 0.01 && cr.radii.z < 1e9);
     let bl = select(0.0, cr.radii.w, cr.radii.w > 0.01 && cr.radii.w < 1e9);
     let max_r = max(max(tl, tr), max(br, bl));
-    if (max_r <= 0.01) { return 1.0; }
+    if (max_r <= 0.01) { return select(0.0, 1.0, pt.x < x1 && pt.y < y1); }
     let qbox = vec2<f32>(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
     var d = length(max(qbox, vec2<f32>(0.0))) + min(max(qbox.x, qbox.y), 0.0);
     if (tl > 0.0 && pt.x < x0 + tl && pt.y < y0 + tl) { d = max(d, length(pt - vec2<f32>(x0 + tl, y0 + tl)) - tl); }
@@ -184,6 +198,13 @@ fn sdf_rrect(p: vec2<f32>, half_size: vec2<f32>, r: f32, squircle: bool) -> f32 
     return outer + min(max(q.x, q.y), 0.0) - rad;
 }
 
+// Sharp axis-aligned rectangles (panes, 1px hairlines, scrims) use direct half-open corner bounds
+// (avoiding `center +/- half_sz` rounding drift) so adjacent quads share an exact boundary with
+// zero 1px gaps or double-blended seams.
+fn sharp_rect_coverage(r: vec4<f32>, pt: vec2<f32>) -> f32 {
+    return select(0.0, 1.0, pt.x >= r.x && pt.x < r.x + r.z && pt.y >= r.y && pt.y < r.y + r.w);
+}
+
 // Selects the quadrant corner radius for p from (TL, TR, BR, BL) = (x, y, z, w).
 fn quad_corner_radius(p: vec2<f32>, r: vec4<f32>) -> f32 {
     let pair = select(r.xw, r.yz, p.x > 0.0);
@@ -243,29 +264,26 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 @fragment
 fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
+    let pt = frag_pt(in.pos, in.pt);
     let fill = f16x4(q.fill);
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {
         let cslot = q.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, aa);
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
         if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(q.clip, in.pt)) {
+    } else if (clipped(q.clip, pt)) {
         discard;
     }
     let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let p = pt - (q.rect.xy + half_sz);
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
     let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
-    // Sharp axis-aligned rectangles (panes, 1px hairlines, scrims) use exact coverage so adjacent
-    // opaque panes keep alpha 1.0 with no translucent AA seams.
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
-    if (max_rad <= 0.01) {
-        fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
-    }
+    if (max_rad <= 0.01) { fill_cov = sharp_rect_coverage(q.rect, pt); }
     // Vibrancy hole (kind 1): handled via vibrancy_fs + vibrancy_pso; discard zero-cov fallback here.
     if (q.kind == 1u) {
         let vc = fill_cov * clip_cov;
@@ -314,7 +332,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (lit.z > 0.0005) {
             // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
             let wash_span = min(max(q.rect.w, 1.0) / 5.2, 6.0);
-            let sheen = exp(-max(in.pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
+            let sheen = exp(-max(pt.y - q.rect.y, 0.0) / wash_span) * lit.z * fill_cov;
             col = vec4<f32>(col.rgb + hi * sheen, clamp(col.a + sheen * 0.4, 0.0, 1.0));
         }
         if (rim.z > 0.0005) {
@@ -345,8 +363,8 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (fill_cov <= 0.0005) { discard; }
         let gsh = f16x4(q.shadow);
         let gb = f16x4(q.border);
-        let tx = clamp((in.pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
-        let ty = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
+        let tx = clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
+        let ty = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
         let t = select(tx, ty, gsh.x > 0.5);
         let grad = mix(fill, f16x4(q.second_ink), t);
         var ra = 0.0;
@@ -391,26 +409,25 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
 @fragment
 fn vibrancy_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
+    let pt = frag_pt(in.pos, in.pt);
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {
         let cslot = q.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, aa);
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
         if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(q.clip, in.pt)) {
+    } else if (clipped(q.clip, pt)) {
         discard;
     }
     let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let p = pt - (q.rect.xy + half_sz);
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
     let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
-    if (max_rad <= 0.01) {
-        fill_cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
-    }
+    if (max_rad <= 0.01) { fill_cov = sharp_rect_coverage(q.rect, pt); }
     fill_cov = fill_cov * clip_cov;
     if (fill_cov <= 0.0005) { discard; }
     return vec4<f32>(0.0, 0.0, 0.0, fill_cov);
@@ -488,18 +505,19 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
 
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
+    let pt = frag_pt(in.pos, in.pt);
     var coverage_scale = 1.0;
     let pol = in.clip_ix >> 30u;
     let slot = in.clip_ix & 0xFFFFu;
     if (slot < arrayLength(&clips)) {
         let cr = clips[slot];
-        let cc = clip_coverage(cr, in.pt, 0.5 / max(u.scale, 1.0));
+        let cc = clip_coverage(cr, pt, 0.5 / max(u.scale, 1.0));
         if (cc <= 0.0005) { discard; }
         coverage_scale = cc;
         let box = cr.rect;
         let feather = (in.clip_ix >> 16u) & 0x3FFFu;
         if (feather != 0u) {
-            let edge = min(in.pt.y - box.y, box.y + box.w - in.pt.y);
+            let edge = min(pt.y - box.y, box.y + box.w - pt.y);
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
@@ -776,13 +794,14 @@ fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
 @fragment
 fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let m = images[in.iid];
+    let pt = frag_pt(in.pos, in.pt);
     var clip_cov = 1.0;
     if ((m.flags & 32u) != 0u) {
         let cslot = m.flags >> 16u;
         if (cslot >= arrayLength(&clips)) { discard; }
-        clip_cov = clip_coverage(clips[cslot], in.pt, 0.5 / max(u.scale, 1.0));
+        clip_cov = clip_coverage(clips[cslot], pt, 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
-    } else if (clipped(m.clip, in.pt)) {
+    } else if (clipped(m.clip, pt)) {
         discard;
     }
     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
@@ -809,10 +828,11 @@ fn tri_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Tri
 }
 @fragment
 fn tri_fs(in: TriVOut) -> @location(0) vec4f {
+    let pt = frag_pt(in.pos, in.pt);
     let slot = in.clip_ix & 0xffffu;
     var clip_cov = 1.0;
     if (in.clip_ix != 0xffffffffu && slot < arrayLength(&clips)) {
-        clip_cov = clip_coverage(clips[slot], in.pt, 0.5 / max(u.scale, 1.0));
+        clip_cov = clip_coverage(clips[slot], pt, 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
     }
     return in.color * clip_cov;
