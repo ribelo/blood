@@ -3321,6 +3321,70 @@ test "verify_bir_own: a linear field moved out on one path only is not gone wher
     assert vo_err(m, vo_mixed_fn(true, false)) is Option.None
 }
 
+/// Slot 0 (`p`) and slot 1 (`q`) are owned `Opt { Some { value: Fd }, None }` parameters. Block 0
+/// switches on `p`'s tag, `Some` to block 1 and the rest to block 2, which both reach block 3's
+/// return. Block 1 moves `p`'s payload out when `take` holds; block 2 runs `none`.
+priv fn vo_absent_fn(take: bool, some_case: u64, move none: Vec<compiler.BirInst>, move none_rows: Vec<compiler.InstOwnership>, tail: compiler.SlotState) -> compiler.BirFunction {
+    let no = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let io = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    let p = compiler.BirSlot { id: 0, name: "p", ty: 14, kind: compiler.BirSlotKind.ParamSink, ownership: compiler.BirSlotOwn.Ordinary }
+    let q = compiler.BirSlot { id: 1, name: "q", ty: 14, kind: compiler.BirSlotKind.ParamSink, ownership: compiler.BirSlotOwn.Ordinary }
+    let payload = compiler.BirPlace { root: 0, projections: [compiler.BirProj.Variant { variant_idx: 0, field_idx: 0, field_ty: 7 }] }
+    let tag = vo_inst(compiler.BirOp.ExtractEnumTag { dst: 1, enum_hash: 6, src: 0 }, Option.None)
+    let after_some = if take { compiler.SlotState.Uninit } else { compiler.SlotState.Init }
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0,
+        slots: [p, q], reg_types: [14, 1, 7, 0, 1, 7, 14, 14],
+        blocks: [
+            compiler.BirBlock { id: 0, label: "b0", insts: [vo_read(0, vo_root(0)), tag], term: compiler.BirTerminator.Switch { discr: 1, discr_ty: compiler.BirScalar.U64, cases: [compiler.BirSwitchCase { case: some_case, block: 1 }], default_bb: 2 }, loop_origin: Option.None },
+            compiler.BirBlock { id: 1, label: "b1", insts: [if take { vo_take(2, payload) } else { vo_unit(3) }], term: compiler.BirTerminator.Jump { target: 3 }, loop_origin: Option.None },
+            compiler.BirBlock { id: 2, label: "b2", insts: none, term: compiler.BirTerminator.Jump { target: 3 }, loop_origin: Option.None },
+            compiler.BirBlock { id: 3, label: "b3", insts: [vo_take_slot(7, 1), vo_unit(3)], term: compiler.BirTerminator.Return { value: 3, origin: Option.None }, loop_origin: Option.None },
+        ],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: Option.Some { value: compiler.FnOwnership {
+            regs: [compiler.RcFlags { borrowed: true, needs_zero: false }, no, no, no, no, no, no, no], slots: [no, no],
+            blocks: [
+                compiler.BlockOwnership { dead_on_entry: [], entry: [compiler.SlotState.Init, compiler.SlotState.Init], insts: [io.clone(), io.clone()] },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [compiler.SlotState.Init, compiler.SlotState.Init], insts: [if take { vo_chg(0, after_some) } else { io.clone() }] },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [compiler.SlotState.Init, compiler.SlotState.Init], insts: none_rows },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [tail, compiler.SlotState.Init], insts: [vo_chg(1, compiler.SlotState.Uninit), io] },
+            ],
+        } },
+    }
+}
+
+/// A `Switch` on an enum's tag proves the other variants' linear fields absent on each edge, so a
+/// slot left holding `None` owes nothing (#2432). Nothing else discharges it.
+test "verify_bir_own: a tag switch ends the linear obligation of the variants an edge rules out, and only of those" {
+    let m = vo_held_module()
+    let io = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    let idle: Vec<compiler.BirInst> = [vo_unit(3)]
+    // `Some` moves its `Fd` out and the other edge holds `None`.
+    assert vo_err(m, vo_absent_fn(true, 0, idle.clone(), [io.clone()], compiler.SlotState.Maybe)) is Option.None
+    // `Some` keeps its `Fd`: the join still owes it.
+    assert vo_err(m, vo_absent_fn(false, 0, idle.clone(), [io.clone()], compiler.SlotState.Init)) is Option.Some(OwnRule.LinearAtExit)
+    // The edge that holds `Some` is the one left alone.
+    assert vo_err(m, vo_absent_fn(true, 1, idle.clone(), [io.clone()], compiler.SlotState.Maybe)) is Option.Some(OwnRule.LinearAtExit)
+
+    // A store after the switch may hold a new `Fd`.
+    let refill: Vec<compiler.BirInst> = [
+        vo_inst(compiler.BirOp.Const { dst: 4, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 3 } }, Option.None),
+        vo_inst(compiler.BirOp.MakeStruct { dst: 5, struct_hash: 1, fields: [4] }, Option.None),
+        vo_inst(compiler.BirOp.MakeEnum { dst: 6, enum_hash: 6, variant_idx: 0, fields: [5] }, Option.None),
+        vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 6 }, Option.Some(compiler.OwnershipOp.Replace { access: compiler.BirMem.Root { at: vo_root(0) }, src: compiler.BirValueUse.Consume { reg: 6 } })),
+    ]
+    assert vo_err(m, vo_absent_fn(true, 0, refill, [io.clone(), io.clone(), io.clone(), io.clone()], compiler.SlotState.Maybe)) is Option.Some(OwnRule.LinearAtExit)
+    // So may a swap, whose other slot can hold `Some`.
+    let swap: Vec<compiler.BirInst> = [vo_inst(compiler.BirOp.SwapPlaces { a: vo_root(0), b: vo_root(1) }, Option.None)]
+    assert vo_err(m, vo_absent_fn(true, 0, swap, [io.clone()], compiler.SlotState.Maybe)) is Option.Some(OwnRule.LinearAtExit)
+
+    // A tag read off another slot, or a store between the read and the switch, proves nothing.
+    let other = vo_absent_fn(true, 0, idle.clone(), [io.clone()], compiler.SlotState.Maybe)
+    other.blocks[0].insts[0] = vo_read(0, vo_root(1))
+    assert vo_err(m, other) is Option.Some(OwnRule.LinearAtExit)
+}
+
 /// `BufDropFrom` was only a change to its buffer, so a body could release a
 /// buffer's items and keep the buffer, or do it to a buffer it never owned.
 test "verify_bir_own: BufDropFrom is accepted only on this frame's own buffer, dropped whole right after" {

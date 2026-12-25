@@ -1,0 +1,68 @@
+/// Guarded and value-tested arms of a `match move` over a linear enum payload (#2432): a match
+/// whose every arm consumes its payload verifies through the BIR ownership gate, and one that
+/// leaves, doubly consumes or borrows it stays rejected.
+namespace blood.own;
+
+priv const MG_STD: str = "linear struct Res { name: str, id: u64 }\nfn drop_res(move r: Res) -> u64 { let Res { name: _, id } = move r; id }\nfn eat(move t: Token) -> u64 { let Token { id } = move t; id }\nfn txt(move s: str) -> u64 { 1u64 }\nfn mk(n: u64) -> Option<Token> { if n > 1u64 { Option.Some { value: Token { id: n } } } else { Option.None } }\nfn opt(move o: Option<Token>) -> u64 { match move o { Option.Some { value: l } => eat(move l), Option.None => 0u64 } }\nenum Out { Ok { value: Token }, Err { error: u64 } }\nenum Lit { A { k: u64, t: Token }, B }\nenum Two { P { a: Token, b: Token }, Q }\nenum Both { X(Token), Y(Token) }\nenum In { Z { k: u64, o: Option<Token> }, W }\nenum Deep { D { o: Option<Token>, k: u64 }, E }\nenum Named { A { t: Token, name: str }, B }\nenum Three { L(Token), M, K }\n";
+priv const MG_O: str = "fn t(move o: Option<Token>, g: bool, h: bool) -> u64 { match move o { ";
+
+/// `t`'s verdict through the full BIR ownership gate: `ok`, or the stage and rule that rejected it.
+priv fn mg_status(src: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, blood.cfg.WriteGap } {
+    trap_gate_status("", "${MG_STD}${src}", false)?
+}
+
+test "own: a guarded match move on a linear payload verifies when every arm consumes it" {
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l) + 100u64, Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == "ok"
+    assert mg_status("${MG_O}Option.None => 0u64, Option.Some { value: l } if g => eat(move l) + 100u64, Option.Some { value: l } => eat(move l) } }")? == "ok"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => eat(move l), Option.None if h => 1u64, Option.None => 0u64 } }")? == "ok"
+    assert mg_status("${MG_O}Option.None if g => 1u64, Option.None => 0u64, Option.Some { value: l } => eat(move l) } }")? == "ok"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l), Option.Some { value: l } if h => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == "ok"
+    assert mg_status("${MG_O}Option.Some { value: l } if l.id > 3u64 => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == "ok"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l), Option.None => 2u64, other => opt(move other) } }")? == "ok"
+    assert mg_status("fn t(move o: Out, g: bool) -> u64 { match move o { Out.Ok { value: l } if g => eat(move l), Out.Ok { value: l } => eat(move l), Out.Err { error: e } => e } }")? == "ok"
+    assert mg_status("fn t(g: bool) -> u64 { let o: Option<Token> = Option.Some { value: Token { id: 1u64 } }; match move o { Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == "ok"
+    assert mg_status("fn t(n: u64, g: bool) -> u64 { match mk(n) { Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Three, g: bool) -> u64 { match move o { Three.L(l) if g => eat(move l), Three.L(l) => eat(move l), Three.M | Three.K => 4u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Option<Token>, g: bool) -> u64 { match move o { Option.Some { value: l } if g => { return eat(move l) }, Option.Some { value: l } => eat(move l), Option.None => { return 3u64 } } }")? == "ok"
+}
+
+test "own: guarded linear arms with several fields, owned text, columns and nested enums verify" {
+    assert mg_status("fn t(move o: Option<Res>, g: bool) -> u64 { match move o { Option.Some { value: l } if g => drop_res(move l), Option.Some { value: l } => drop_res(move l), Option.None => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Named, g: bool) -> u64 { match move o { Named.A { t: l, name } if g => eat(move l) + txt(move name), Named.A { t: l, name } => eat(move l) + txt(move name), Named.B => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Named, g: bool) -> u64 { match move o { Named.A { t: l, .. } if g => eat(move l), Named.A { t: l, .. } => eat(move l), Named.B => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Two, g: bool) -> u64 { match move o { Two.P { a, b } if g => eat(move a) + eat(move b), Two.P { a, b } => eat(move a) + eat(move b), Two.Q => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Option<Token>, move p: Option<Token>, g: bool) -> u64 { match (move o, move p) { (Option.Some { value: a }, Option.Some { value: b }) if g => eat(move a) + eat(move b), (Option.Some { value: a }, Option.Some { value: b }) => eat(move a) + eat(move b), (Option.Some { value: a }, Option.None) => eat(move a), (Option.None, Option.Some { value: b }) => eat(move b), (Option.None, Option.None) => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Option<Token>, n: u64) -> u64 { match (move o, n) { (Option.Some { value: a }, 3u64) => eat(move a), (Option.Some { value: a }, _) => eat(move a) + 1u64, (Option.None, 3u64) => 3u64, (Option.None, _) => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: Deep, g: bool) -> u64 { match move o { Deep.D { o: Option.Some { value: l }, k } if g => eat(move l) + k, Deep.D { o: Option.Some { value: l }, .. } => eat(move l), Deep.D { o: Option.None, .. } => 1u64, Deep.E => 0u64 } }")? == "ok"
+}
+
+test "own: a guarded linear match in a loop leaves its slot free for the next pass" {
+    assert mg_status("fn t(n: u64, g: bool) -> u64 { let s: u64 = 0u64; let i: u64 = 0u64; while i < n { s = s + match mk(i) { Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 }; i = i + 1u64 }; s }")? == "ok"
+    assert mg_status("fn mk(n: u64) -> Option<Res> { if n > 1u64 { Option.Some { value: Res { name: \"x\", id: n } } } else { Option.None } }\nfn t(n: u64, g: bool) -> u64 { let s: u64 = 0u64; let i: u64 = 0u64; while i < n { s = s + match mk(i) { Option.Some { value: l } if g => drop_res(move l), Option.Some { value: l } => drop_res(move l), Option.None => 0u64 }; i = i + 1u64 }; s }")? == "ok"
+}
+
+test "own: a literal field pattern beside a linear payload verifies when every arm consumes it" {
+    assert mg_status("fn t(move o: Lit) -> u64 { match move o { Lit.A { k: 5u64, t: l } => eat(move l) + 100u64, Lit.A { t: l, .. } => eat(move l), Lit.B => 0u64 } }")? == "ok"
+    assert mg_status("fn t(move o: In) -> u64 { match move o { In.Z { k: 5u64, o: Option.Some { value: l } } => eat(move l), In.Z { k: 5u64, o: Option.None } => 5u64, In.Z { o: Option.Some { value: l }, .. } => eat(move l), In.Z { o: Option.None, .. } => 6u64, In.W => 0u64 } }")? == "ok"
+}
+
+test "own: a guarded or literal arm that leaves the linear payload stays rejected" {
+    assert mg_status("${MG_O}Option.Some { value: l } if g => 7u64, Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => 7u64, Option.None => 0u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("fn t(move o: Lit) -> u64 { match move o { Lit.A { k: 5u64, t: l } => 1u64, Lit.A { t: l, .. } => eat(move l), Lit.B => 0u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("fn t(move o: Both, g: bool) -> u64 { match move o { Both.X(l) if g => eat(move l), Both.X(l) => eat(move l), Both.Y(l) => 7u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("fn t(move o: Two, g: bool) -> u64 { match move o { Two.P { a, b } if g => eat(move a), Two.P { a, b } => eat(move a) + eat(move b), Two.Q => 0u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("fn t(move o: Deep, g: bool) -> u64 { match move o { Deep.D { o: Option.Some { value: l }, k } if g => k, Deep.D { o: Option.Some { value: l }, .. } => eat(move l), Deep.D { o: Option.None, .. } => 1u64, Deep.E => 0u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("fn t(move o: Option<Token>, move p: Option<Token>, g: bool) -> u64 { match (move o, move p) { (Option.Some { value: a }, Option.Some { value: b }) if g => eat(move a) + eat(move b), (Option.Some { value: a }, Option.Some { value: b }) => eat(move a) + eat(move b), (Option.Some { value: a }, Option.None) => 1u64, (Option.None, Option.Some { value: b }) => eat(move b), (Option.None, Option.None) => 0u64 } }")? == ":own:linear_not_consumed"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l), Option.Some { .. } => 7u64, Option.None => 0u64 } }")? == ":probe:check:linear_not_consumed"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l), _ => 7u64 } }")? == ":probe:check:linear_not_consumed"
+}
+
+test "own: a guard cannot move the payload, and no arm consumes it twice or out of a borrow" {
+    assert mg_status("${MG_O}Option.Some { value: l } if eat(move l) > 1u64 => 1u64, Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == ":probe:check:invalid_pattern_guard"
+    assert mg_status("${MG_O}Option.Some { value: l } if eat(move l) > 1u64 => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == ":probe:check:invalid_pattern_guard"
+    assert mg_status("${MG_O}Option.Some { value: l } if g => eat(move l) + eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == ":own:use_after_move"
+    assert mg_status("fn t(move o: Option<Token>, g: bool) -> u64 { let n = match move o { Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 }; n + match move o { Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == ":own:use_after_move"
+    assert mg_status("fn t(o: Option<Token>, g: bool) -> u64 { match move o { Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => eat(move l), Option.None => 0u64 } }")? == ":own:moved_read_param"
+    assert mg_status("fn t(o: Option<Token>, g: bool) -> u64 { match o { Option.Some { value: l } if g => eat(move l), Option.Some { value: l } => 1u64, Option.None => 0u64 } }")? == ":own:view_escapes"
+}

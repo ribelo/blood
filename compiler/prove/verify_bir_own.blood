@@ -5136,8 +5136,8 @@ priv fn own_reads_emptied(m: compiler.BirModule, f: compiler.BirFunction, mut om
 
 priv fn own_linear_held_paths(m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, lin: Vec<u8>, paths: [Vec<compiler.BirProj>], root: u32, mut at: Vec<compiler.BirProj>, depth: u64) -> bool {
     let ty = own_path_leaf_ty(f, root, at.view_of())
-    if own_linear_kind(lin, ty) != 1u8 || (paths.len > 0 && own_paths_in_linear(paths, at.view_of())) { return false }
-    if depth > 16 { return true }
+    if own_linear_kind(lin, ty) == 0u8 || (paths.len > 0 && own_paths_in_linear(paths, at.view_of())) { return false }
+    if depth > 16 || own_linear_kind(lin, ty) != 1u8 { return true }
     let base_len = at.len()
     match m.types[ty.to_u64()] {
         compiler.BirTypeNode.Tuple { items } => {
@@ -5162,6 +5162,26 @@ priv fn own_linear_held_paths(m: compiler.BirModule, f: compiler.BirFunction, me
                     let held = own_linear_held_paths(m, f, memo, lin, paths, root, mut at, depth + 1)
                     at.truncate(base_len)
                     if held { return true }
+                }
+                false
+            }
+            Option.None => true
+        }
+        // An enum holds a linear part until every linear field of every variant is moved out or
+        // proven absent. Without a path below it there is nothing to prove that with.
+        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) {
+            Option.Some { value: ei } => {
+                let e = m.enums[ei.to_u64()]
+                if e.linear || !own_paths_has_descendant_linear(paths, at.view_of()) { return true }
+                for v in 0..e.variants.len() {
+                    for k in 0..e.variants[v].fields.len() {
+                        let ft = e.variants[v].fields[k].ty
+                        if own_linear_kind(lin, ft) == 0u8 { continue }
+                        at.push(compiler.BirProj.Variant { variant_idx: v.to_u32(), field_idx: k, field_ty: ft })
+                        let held = own_linear_held_paths(m, f, memo, lin, paths, root, mut at, depth + 1)
+                        at.truncate(base_len)
+                        if held { return true }
+                    }
                 }
                 false
             }
@@ -5202,15 +5222,155 @@ priv fn own_linear_lost_paths(m: compiler.BirModule, f: compiler.BirFunction, ow
     own_linear_held_paths(m, f, om.abi, om.linear_types, paths, at.root, mut cur, 0)
 }
 
-priv fn own_linear_lost_slot(m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, mut om: OwnMemo, holes: OwnSlotMap, it: OwnPathInterner, states: buf<u8>, mixed: buf<u64>, at: compiler.BirPlace, drop: bool) -> bool {
+/// Linear fields that a `Switch` on an enum's tag proves absent: `path` below `slot` belongs to a
+/// variant the taken edge rules out, so nothing linear is held there. One bit per row: `entry` keeps
+/// what holds on every edge into a block (ones until a predecessor is walked), `cur` is the walk's
+/// copy. A store to the slot ends its facts, and a slot written any other way never has one.
+priv struct OwnAbsentRow { slot: u32, path: Vec<compiler.BirProj> }
+priv struct OwnAbsent { rows: Vec<OwnAbsentRow>, edges: Vec<OwnAbsentEdge>, words: u64, entry: buf<u64>, cur: buf<u64> }
+/// Row `row` is absent on every edge from block `from` to block `to`.
+@derive(Copy)
+priv struct OwnAbsentEdge { from: u32, to: u32, row: u32 }
+
+/// Bounds `OwnAbsent.rows` and `OwnAbsent.edges`; past it a switch proves nothing.
+priv const OWN_ABSENT_CAP: u64 = 4096u64
+
+/// The place whose tag `blk`'s `Switch` reads: a load or lend of a direct place in the same block,
+/// with no store, take or drop of its root after it.
+priv fn own_switch_subject(blk: compiler.BirBlock, k0: u64, pl: OwnPlaces) -> Option<compiler.BirPlace> {
+    let compiler.BirTerminator.Switch { discr, .. } = blk.term else { return Option.None }
+    let want = discr
+    let tagged = false
+    for back in 0..blk.insts.len() {
+        let ii = blk.insts.len() - back - 1
+        let defs = compiler.op_defs(blk.insts[ii].op)
+        if !(defs.0 is Option.Some { value: x } && x == want) { continue }
+        match blk.insts[ii].op {
+            compiler.BirOp.ExtractEnumTag { src, .. } if !tagged => { want = src; tagged = true }
+            compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.LendPlace { place, .. } if tagged => {
+                if !own_direct_path(place) { return Option.None }
+                for k in (k0 + ii + 1)..(k0 + blk.insts.len()) {
+                    for ui in pl.at[k]..pl.at[k + 1] {
+                        if pl.uses[ui].place.root == place.root && !(pl.uses[ui].kind is OwnPlaceKind.Read) { return Option.None }
+                    }
+                }
+                return Option.Some { value: place.clone() }
+            }
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Per slot, whether every write of it is a whole store, a take or a drop, which this walk sees in
+/// place. A mutable lend, an `inout` argument, a swap or a raw address may change the variant later,
+/// and a store into a field may leave a linear part in a slot that still counts as empty.
+priv fn own_absent_slots(f: compiler.BirFunction, own: compiler.FnOwnership, pl: OwnPlaces, slot_lin: Vec<u8>) -> Vec<bool> {
+    let ok: Vec<bool> = [slot_lin[si] == 1u8 && !own.slots[si].borrowed && !(f.slots[si].kind is compiler.BirSlotKind.ParamBorrow) for si in 0..slot_lin.len()]
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let k = pl.k0[bi] + ii
+            let raw = f.blocks[bi].insts[ii].op is compiler.BirOp.AtomicAddr | compiler.BirOp.AtomicLoad
+            let seen = match f.blocks[bi].insts[ii].op {
+                compiler.BirOp.StorePlace { place, .. } => place.projections.len() == 0
+                compiler.BirOp.DropSlot | compiler.BirOp.TakeSlot => true
+                compiler.BirOp.LoadPlace => f.blocks[bi].insts[ii].ownership is Option.Some { value: compiler.OwnershipOp.Take }
+                _ => false
+            }
+            for ui in pl.at[k]..pl.at[k + 1] {
+                let r = pl.uses[ui].place.root.to_u64()
+                if r < ok.len() && (raw || (!seen && !(pl.uses[ui].kind is OwnPlaceKind.Read))) { ok[r] = false }
+            }
+        }
+    }
+    ok
+}
+
+priv fn own_absent_new(m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, om: OwnMemo, pl: OwnPlaces, slot_lin: Vec<u8>) -> OwnAbsent {
+    let out = OwnAbsent { rows: [], edges: [], words: 0u64, entry: std.buf.new<u64>(), cur: std.buf.new<u64>() }
+    if !slot_lin.any(|k| k == 1u8) || !f.blocks.any(|b| b.term is compiler.BirTerminator.Switch) { return out }
+    let ok = own_absent_slots(f, own, pl, slot_lin)
+    for bi in 0..f.blocks.len() {
+        let compiler.BirTerminator.Switch { cases, default_bb, .. } = f.blocks[bi].term else { continue }
+        let Option.Some { value: place } = own_switch_subject(f.blocks[bi], pl.k0[bi], pl) else { continue }
+        if place.root.to_u64() >= ok.len() || !ok[place.root.to_u64()] { continue }
+        let ty = compiler.place_ty(f, place)
+        if ty.to_u64() >= m.types.len() || own_linear_kind(om.linear_types, ty) != 1u8 { continue }
+        let compiler.BirTypeNode.Enum { def } = m.types[ty.to_u64()] else { continue }
+        let Option.Some { value: ei } = compiler.memo_enum_row(om.abi, def) else { continue }
+        let targets: Vec<u32> = [default_bb]
+        for c in cases { if !targets.contains(c.block) { targets.push(c.block) } }
+        for v in 0..m.enums[ei.to_u64()].variants.len() {
+            let fields = m.enums[ei.to_u64()].variants[v].fields
+            let to = for c in cases { if c.case == v { break c.block } } else { default_bb }
+            for k in 0..fields.len() {
+                if own_linear_kind(om.linear_types, fields[k].ty) != 1u8 { continue }
+                let path = place.projections.clone()
+                path.push(compiler.BirProj.Variant { variant_idx: v.to_u32(), field_idx: k, field_ty: fields[k].ty })
+                let row = for ri in 0..out.rows.len() { if out.rows[ri].slot == place.root && own_bir_path_eq(out.rows[ri].path.view_of(), path.view_of()) { break ri } } else { out.rows.len() }
+                if out.rows.len() + targets.len() > OWN_ABSENT_CAP || out.edges.len() + targets.len() > OWN_ABSENT_CAP { return own_absent_sized(move out, f.blocks.len()) }
+                if row == out.rows.len() { out.rows.push(OwnAbsentRow { slot: place.root, path }) }
+                for t in targets { if t != to { out.edges.push(OwnAbsentEdge { from: bi.to_u32(), to: t, row: row.to_u32() }) } }
+            }
+        }
+    }
+    own_absent_sized(move out, f.blocks.len())
+}
+
+priv fn own_absent_sized(move out: OwnAbsent, nb: u64) -> OwnAbsent {
+    out.words = (out.rows.len() + 63) / 64
+    out.entry = std.buf.filled<u64>(nb * out.words, std.u64.MAX)
+    out.cur = std.buf.filled<u64>(out.words, 0u64)
+    // Nothing is known on entry to the function.
+    for w in 0..out.words { out.entry.set(w, 0u64) }
+    out
+}
+
+/// Loads `bi`'s entry facts for its walk.
+priv fn own_absent_load(mut ab: OwnAbsent, bi: u64) {
+    for w in 0..ab.words { ab.cur.set(w, ab.entry.get(bi * ab.words + w)) }
+}
+
+/// Ends every fact about `slot`: a store may have changed its variant.
+priv fn own_absent_kill(mut ab: OwnAbsent, slot: u32) {
+    for ri in 0..ab.rows.len() { if ab.rows[ri].slot == slot { own_bit_clr(mut ab.cur, 0, ri) } }
+}
+
+/// Meets the walk's facts, with what the edge itself proves, into `ti`'s entry. A slot that is
+/// empty on this edge holds nothing, so it constrains no fact, and an absent field takes everything
+/// below it along. Returns whether the entry changed.
+priv fn own_absent_flow(mut ab: OwnAbsent, bi: u64, ti: u64, states: buf<u8>) -> bool {
+    let changed = false
+    for ri in 0..ab.rows.len() {
+        if !own_bit_get(ab.entry, ti * ab.words, ri) || states.get(ab.rows[ri].slot.to_u64()) == ST_UNINIT { continue }
+        let proven = for by in 0..ab.rows.len() {
+            if ab.rows[by].slot != ab.rows[ri].slot || !own_bir_path_prefix(ab.rows[by].path.view_of(), ab.rows[ri].path.view_of()) { continue }
+            if own_bit_get(ab.cur, 0, by) { break true }
+            if ab.edges.any(|e| e.from.to_u64() == bi && e.to.to_u64() == ti && e.row.to_u64() == by) { break true }
+        } else { false }
+        if !proven { own_bit_clr(mut ab.entry, ti * ab.words, ri); changed = true }
+    }
+    changed
+}
+
+/// `own_linear_lost_paths` over `paths` and every path of `at`'s slot proven absent here.
+priv fn own_linear_lost_around(m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, mut om: OwnMemo, paths: [Vec<compiler.BirProj>], ab: OwnAbsent, states: buf<u8>, mixed: buf<u64>, at: compiler.BirPlace, drop: bool) -> bool {
+    let known = for ri in 0..ab.rows.len() { if ab.rows[ri].slot == at.root && own_bit_get(ab.cur, 0, ri) { break true } } else { false }
+    if !known { return own_linear_lost_paths(m, f, own, mut om, paths, states, mixed, at, drop) }
+    let around = own_clone_paths(paths)
+    for ri in 0..ab.rows.len() { if ab.rows[ri].slot == at.root && own_bit_get(ab.cur, 0, ri) { around.push(ab.rows[ri].path.clone()) } }
+    own_linear_lost_paths(m, f, own, mut om, around.view_of(), states, mixed, at, drop)
+}
+
+priv fn own_linear_lost_slot(m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership, mut om: OwnMemo, holes: OwnSlotMap, it: OwnPathInterner, ab: OwnAbsent, states: buf<u8>, mixed: buf<u64>, at: compiler.BirPlace, drop: bool) -> bool {
     let su = at.root.to_u64()
     let wi = if holes.work_idx.len() > 0 { holes.work_idx.get(su) } else { std.u32.MAX }
     if wi != std.u32.MAX {
-        own_linear_lost_paths(m, f, own, mut om, holes.work[wi.to_u64()].paths.view_of(), states, mixed, at, drop)
+        own_linear_lost_around(m, f, own, mut om, holes.work[wi.to_u64()].paths.view_of(), ab, states, mixed, at, drop)
     } else {
         let id = if holes.ids.len() > 0 { holes.ids.get(su).to_u64() } else { 0u64 }
-        if id != 0u64 { own_linear_lost_paths(m, f, own, mut om, it.sets[id].paths.view_of(), states, mixed, at, drop) }
-        else { let empty_ps: Vec<Vec<compiler.BirProj>> = []; own_linear_lost_paths(m, f, own, mut om, empty_ps.view_of(), states, mixed, at, drop) }
+        if id != 0u64 { own_linear_lost_around(m, f, own, mut om, it.sets[id].paths.view_of(), ab, states, mixed, at, drop) }
+        else { let empty_ps: Vec<Vec<compiler.BirProj>> = []; own_linear_lost_around(m, f, own, mut om, empty_ps.view_of(), ab, states, mixed, at, drop) }
     }
 }
 
@@ -10882,6 +11042,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
     // can leave Init or Uninit until a later predecessor makes the result Maybe.
     // Keep only the first disagreement on each block's most recent walk.
     let mismatch: Vec<Option<u32>> = []
+    let absent = own_absent_new(m, f, own, om, pl, slot_lin)
     let exit_leak = if has_lin { std.buf.filled<bool>(nb, false) } else { std.buf.new<bool>() }
     // Reusable scratch per block (zero heap allocs inside the fixpoint loop when holes/moved are empty!)
     let states = std.buf.filled<u8>(ns, ST_UNINIT)
@@ -10963,6 +11124,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 if entry_moved.len() > 0 { own_sm_load(mut moved, entry_moved[bi].view_of()) } else { let empty_em: Vec<OwnSlotSet> = []; own_sm_load(mut moved, empty_em.view_of()) }
             } else { moved.touched = false }
             let leak = has_lin && entry_leak.get(bi)
+            own_absent_load(mut absent, bi)
             let cd_done = has_cell_drop && entry_cd_done.get(bi)
             let kbase = pl.k0[bi]
             for ii: u64 in 0..ni {
@@ -11033,7 +11195,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                         if is_drop && has_cell_drop && f.slots[at.root.to_u64()].ownership is compiler.BirSlotOwn.CellDrop {
                             let cd_ok = !cd_done && (cd_ok_k == k || own_cell_drop(m, f, cfg, own, pl, mut om.abi, om.has_entry, bi, ob, blk, ii, at))
                             if !cd_ok {
-                                let rule = if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, at, true) { OwnRule.LinearAtExit } else { OwnRule.SlotMismatch }
+                                let rule = if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, at, true) { OwnRule.LinearAtExit } else { OwnRule.SlotMismatch }
                                 fail own_fail(f, bi.to_u32(), ii.to_u32(), rule)
                             }
                             cd_ok_k = k
@@ -11046,9 +11208,9 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                                     let around = if wi != std.u32.MAX { own_clone_paths(holes.work[wi.to_u64()].paths.view_of()) }
                                         else { let hid = if holes.ids.len() > 0 { holes.ids.get(su).to_u64() } else { 0u64 }; if hid != 0u64 { own_clone_paths(path_it.sets[hid].paths.view_of()) } else { [] } }
                                     around.push(gone.projections.clone())
-                                    own_linear_lost_paths(m, f, own, mut om, around.view_of(), states, mixed, at, true)
+                                    own_linear_lost_around(m, f, own, mut om, around.view_of(), absent, states, mixed, at, true)
                                 }
-                                Option.None => own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, at, true)
+                                Option.None => own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, at, true)
                             }
                             if lost { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LinearAtExit) }
                         }
@@ -11100,11 +11262,11 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                         if at.projections.len() == 0 {
                             if states.get(r) == ST_UNINIT && (slot_flags.get(r) & 1u8) != 0u8 { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.UseUninit) }
                             if own_hole_at_drop_slot(m, f, own, mut om.abi, holes, mut path_it, states, at.root) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop) }
-                            if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, at, false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
+                            if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, at, false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
                             own_set_whole_slot(mut holes, mut moved, mut all_moved, has_any_all_moved, mut states, mut partial, mut unwritten, at.root, ST_INIT)
                             if has_lin { own_bit_clr(mut mixed, 0, r) }
                         } else {
-                            if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, at, false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
+                            if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, at, false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
                             if own_moved_has(moved, all_moved, has_any_all_moved, at.root) {
                                 try { own_moved_drop_prefix(m, mut om, f, mut moved, path_it, mut all_moved, has_any_all_moved, at)? } catch { OwnIndexOverflow => fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.Dimensions) }
                             }
@@ -11119,7 +11281,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                             let slot = state_root
                             own_slot_bound(f, bi, ii, slot, ns)?
                             let is_ds = otag is OwnOpTag.DropSlot
-                            if has_lin && is_ds && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, own_slot_place(slot), true) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LinearAtExit) }
+                            if has_lin && is_ds && own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, own_slot_place(slot), true) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LinearAtExit) }
                             if has_cell_drop && is_ds && f.slots[slot.to_u64()].ownership is compiler.BirSlotOwn.CellDrop { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.SlotMismatch) }
                             if own_hole_at_drop_slot(m, f, own, mut om.abi, holes, mut path_it, states, slot) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop) }
                             if is_ds && own_slot_emptied(own, slot_flags, states, slot) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.SlotMismatch) }
@@ -11128,7 +11290,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                         } else if otag is OwnOpTag.StoreWhole {
                             let slot = state_root
                             own_slot_bound(f, bi, ii, slot, ns)?; let r = slot.to_u64()
-                            if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, own_slot_place(slot), false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
+                            if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, own_slot_place(slot), false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
                             if !own.slots[r].borrowed && (slot_flags.get(r) & 1u8) != 0u8 && own_hole_at_drop_slot(m, f, own, mut om.abi, holes, mut path_it, states, slot) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop) }
                             own_set_whole_slot(mut holes, mut moved, mut all_moved, has_any_all_moved, mut states, mut partial, mut unwritten, slot, ST_INIT)
                             if has_lin { own_bit_clr(mut mixed, 0, r) }
@@ -11140,7 +11302,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                             let pty = compiler.place_ty(f, place)
                             if compiler.owns_buf(m, pty, mut om.abi) {
                                 if !own.slots[r].borrowed {
-                                    if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, place, false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
+                                    if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, place, false) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.FillOccupied) }
                                     own_replace_projected_slot(m, f, own, mut om, mut holes, path_it, states, has_unwritten && own_bit_get(unwritten, 0, r), place, bi.to_u32(), ii.to_u32())?
                                 } else if states.get(r) != ST_INIT { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.UseUninit) }
                             } else if has_lin && !own.slots[r].borrowed && own_linear_kind(om.linear_types, pty) == 2u8 {
@@ -11164,6 +11326,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 if has_mixed_storage && state_root != std.u32.MAX && state_root.to_u64() < ns && own_bit_get(mixed_storage, 0, state_root.to_u64()) && !own_sm_has(holes, state_root) {
                     own_bit_clr(mut mixed_storage, 0, state_root.to_u64())
                 }
+                if absent.words != 0u64 && inst_cur.op is compiler.BirOp.StorePlace { place } { own_absent_kill(mut absent, place.root) }
                 let oi = ob.insts[ii]
                 if (mismatch.len() == 0 || mismatch[bi] is Option.None) && !own_changes_ok(before_state, state_root, states, oi.changes) {
                     if mismatch.len() == 0 { mismatch = Vec.filled(nb, Option<u32>.None) }
@@ -11190,7 +11353,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                     for si: u64 in 0..ns {
                         if slot_lin[si] == 0u8 || (slot_flags.get(si) & 2u8) == 0u8 || own.slots[si].borrowed || states.get(si) == ST_UNINIT { continue }
                         if slot_lin[si] == 2u8 { fail own_fail(f, bi.to_u32(), ni.to_u32(), OwnRule.Dimensions) }
-                        if own_bit_get(mixed, 0, si) || own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, own_slot_place(si.to_u32()), false) { leak = true; break }
+                        if own_bit_get(mixed, 0, si) || own_linear_lost_slot(m, f, own, mut om, holes, path_it, absent, states, mixed, own_slot_place(si.to_u32()), false) { leak = true; break }
                     }
                     // A predecessor's stale trailer can explain this leak. Save the last
                     // walk's result and judge it only after every block has converged.
@@ -11265,6 +11428,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 let t_off = ti * ns; let tw = ti * sw
                 let tch = false
                 let staged = false
+                if absent.words != 0u64 && own_absent_flow(mut absent, bi, ti, states) { tch = true }
                 if has_lin && leak && !entry_leak.get(ti) { entry_leak.set(ti, true); tch = true }
                 if has_cell_drop && cd_done && !entry_cd_done.get(ti) { entry_cd_done.set(ti, true); tch = true }
                 if has_lin && (bflags.get(ti) & 1u8) != 0u8 {
