@@ -1632,3 +1632,72 @@ test "trigger, alter and view hash tables stay stamped with the session SipKey" 
         assert outs[2] == "1|5\n2|8\n"
     }
 }
+
+/// Run `outer` against `setup` and return its outcome (`ok` or `constraint`)
+/// followed by the rows of `log`, requiring direct and general inserts to agree.
+priv fn trig_policy_outcome(setup: str, outer: str) -> str needs { std.sys.Fs } fails { Error } {
+    let outs: Vec<str> = []
+    for fast in [true, false] {
+        let path = "/trig-policy-${fast}"
+        if std.sys.Fs.exists(path) ?? false { try { std.sys.Fs.remove(path)? } catch { _ => fail Error.Io } }
+        let db = Database.open_writer(path, "")?
+        defer Database.close(move db)
+        db.session.pager.fast_paths = fast
+        let _ = db.exec(setup)?
+        let state = match (try db.exec(outer)) {
+            .Ok(_) => "ok",
+            .Err(.Constraint) => "constraint",
+            .Err(e) => fail e,
+        }
+        outs.push("$state:${trig_seq_text(mut db, "SELECT v FROM log ORDER BY v")?}")
+    }
+    assert outs[0] == outs[1]
+    outs[0].clone()
+}
+
+test "trigger DELETE step resets the outer conflict policy while INSERT and UPDATE steps inherit it" {
+    provide { std.sys.MemFs } {
+        // Outcomes checked against sqlite3 3.54.0.
+        let base = "CREATE TABLE t(a UNIQUE, b); CREATE TABLE q(x); CREATE TABLE log(k PRIMARY KEY, v);
+            INSERT INTO t VALUES(9, 9); INSERT INTO q VALUES(1); INSERT INTO log VALUES('k', 'old');"
+        let conflict = "INSERT INTO log VALUES('k', 'new')"
+        let ignore = "INSERT OR IGNORE INTO log VALUES('k', 'new')"
+        for timing in ["BEFORE", "AFTER"] {
+            let del = "$base CREATE TRIGGER t1 AFTER INSERT ON t BEGIN DELETE FROM q; END;
+                CREATE TRIGGER t2 AFTER UPDATE ON t BEGIN DELETE FROM q; END;"
+            let plain = "$del CREATE TRIGGER q1 $timing DELETE ON q BEGIN $conflict; END"
+            for outer in ["INSERT OR REPLACE INTO t VALUES(1, 1)", "INSERT OR IGNORE INTO t VALUES(1, 1)",
+                          "UPDATE OR REPLACE t SET b = 1", "UPDATE OR IGNORE t SET b = 1"] {
+                assert trig_policy_outcome(plain, outer)? == "constraint:old\n"
+            }
+            let kept = "$del CREATE TRIGGER q1 $timing DELETE ON q BEGIN $ignore; END"
+            let replaced = "$del CREATE TRIGGER q1 $timing DELETE ON q BEGIN INSERT OR REPLACE INTO log VALUES('k', 'new'); END"
+            for outer in ["INSERT OR ABORT INTO t VALUES(1, 1)", "INSERT OR FAIL INTO t VALUES(1, 1)",
+                          "INSERT OR ROLLBACK INTO t VALUES(1, 1)",
+                          "INSERT INTO t VALUES(9, 1) ON CONFLICT(a) DO UPDATE SET b = 1"] {
+                assert trig_policy_outcome(kept, outer)? == "ok:old\n"
+                assert trig_policy_outcome(replaced, outer)? == "ok:new\n"
+            }
+            // An intermediate INSERT step inherits, the DELETE below it still resets.
+            let nested = "$base CREATE TABLE d(y);
+                CREATE TRIGGER t1 AFTER INSERT ON t BEGIN INSERT INTO d VALUES(1); END;
+                CREATE TRIGGER d1 AFTER INSERT ON d BEGIN DELETE FROM q; END;
+                CREATE TRIGGER q1 $timing DELETE ON q BEGIN $conflict; END"
+            assert trig_policy_outcome(nested, "INSERT OR REPLACE INTO t VALUES(1, 1)")? == "constraint:old\n"
+        }
+        // The DELETE of a view reaches its INSTEAD OF program the same way.
+        let view = "$base CREATE VIEW vq AS SELECT x FROM q;
+            CREATE TRIGGER t1 AFTER INSERT ON t BEGIN DELETE FROM vq; END;
+            CREATE TRIGGER v1 INSTEAD OF DELETE ON vq BEGIN $conflict; END"
+        assert trig_policy_outcome(view, "INSERT OR REPLACE INTO t VALUES(1, 1)")? == "constraint:old\n"
+        // INSERT and UPDATE steps keep propagating the outer policy.
+        for step in ["INSERT INTO q VALUES(2)", "UPDATE q SET x = 3"] {
+            let carried = "$base CREATE TRIGGER t1 AFTER INSERT ON t BEGIN $step; END;
+                CREATE TRIGGER q1 AFTER INSERT ON q BEGIN $conflict; END;
+                CREATE TRIGGER q2 AFTER UPDATE ON q BEGIN $conflict; END"
+            assert trig_policy_outcome(carried, "INSERT INTO t VALUES(1, 1)")? == "constraint:old\n"
+            assert trig_policy_outcome(carried, "INSERT OR REPLACE INTO t VALUES(1, 1)")? == "ok:new\n"
+            assert trig_policy_outcome(carried, "INSERT OR IGNORE INTO t VALUES(1, 1)")? == "ok:old\n"
+        }
+    }
+}
