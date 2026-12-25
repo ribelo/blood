@@ -603,6 +603,68 @@ test "grid Fr columns shrink to zero instead of snapping back to natural width w
     }
 }
 
+/// Lays out a `Hug` grid of `cells` under `tracks` in a 1400 pt viewport: cell `k` is node `k + 2`.
+priv fn hug_grid(tracks: Vec<ui.GridTrack>, cells: Vec<str>, gap: f32) -> ui.engine.Laid {
+    let v = ui.View.new<Msg>(16, 1400.0, 400.0)
+    v.col("root", ui.Box {}, |mut v| {
+        v.grid("g", ui.Box { w: .Hug, h: .Hug, gap }, tracks, |mut v| {
+            for k in 0..cells.len() { v.item(k, cells[k], ui.Font.body()) }
+        })
+    })
+    let laid = ui.engine.Laid.new(16)
+    ui.engine.place(v.decl, 1400.0, 400.0, ui.OutlineText {}, mut laid)
+    laid
+}
+
+test "a Hug grid of equal Fr tracks is wide enough that its widest cell does not wrap" {
+    let l = hug_grid([ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }], ["Cancel and discard", "OK"], 0.0)
+    assert l.target[2].h == 16.0 && l.target[3].h == 16.0
+    assert l.track_w[0] == 126.0 && l.track_w[1] == 126.0 && l.target[1].w == 252.0
+    assert l.probes[2] == 1u8 && l.probes[3] == 1u8
+}
+
+test "a Hug grid of unequal Fr tracks keeps their ratio with every column at least its natural width" {
+    let l = hug_grid([ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 2.0 }], ["Cancel and discard", "OK"], 0.0)
+    assert l.track_w[0] == 126.0 && l.track_w[1] == 252.0
+    assert l.target[2].h == 16.0 && l.target[3].h == 16.0
+    let r = hug_grid([ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 2.0 }], ["OK", "Cancel and discard"], 0.0)
+    assert r.track_w[0] == 63.0 && r.track_w[1] == 126.0 && r.target[1].w == 189.0
+
+    // Weights whose shares round in f32 never cost a cell its last ULP and a spurious wrap.
+    for k: u64 in 1..50 {
+        let w = k.to_f32() * 0.1
+        let f = hug_grid([ui.GridTrack.Fr { n: w }, ui.GridTrack.Fr { n: 0.7 }, ui.GridTrack.Fr { n: 1.3 }], ["ab cd", "Cancel and discard", "x yz"], 3.3)
+        assert f.most_probes() == 1u8
+    }
+}
+
+test "a Hug grid mixes Fixed, Auto and Fr tracks and gaps without starving a Fr column" {
+    let l = hug_grid([ui.GridTrack.Fixed { pt: 40.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }], ["a", "Cancel and discard", "OK"], 8.0)
+    assert l.track_w[0] == 40.0 && l.track_w[1] == 126.0 && l.track_w[2] == 126.0
+    assert l.target[1].w == 308.0
+    assert l.target[2].h == 16.0 && l.target[3].h == 16.0 && l.target[4].h == 16.0
+    let a = hug_grid([ui.GridTrack.Auto, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }], ["abc", "OK", "Cancel and discard"], 0.0)
+    assert a.track_w[0] == 21.0 && a.track_w[1] == 126.0 && a.track_w[2] == 126.0
+}
+
+test "a Hug grid stays finite with zero, NaN, infinite, tiny and huge Fr weights" {
+    let zero: f32 = 0.0
+    for bad in [zero, zero / zero, 1.0 / zero, -1.0] {
+        let l = hug_grid([ui.GridTrack.Fr { n: bad }, ui.GridTrack.Fr { n: 1.0 }], ["OK", "Cancel and discard"], 0.0)
+        assert l.track_w[0] == 0.0 && l.track_w[1] == 126.0 && l.target[1].w == 126.0
+        // With no usable weight at all, the columns keep their natural widths.
+        let n = hug_grid([ui.GridTrack.Fr { n: bad }, ui.GridTrack.Fr { n: bad }], ["OK", "Cancel and discard"], 0.0)
+        assert n.track_w[0] == 14.0 && n.track_w[1] == 126.0 && n.target[1].w == 140.0
+    }
+    // A ratio no viewport can hold fills the one there is.
+    for (a, b) in [(1.0e-30f32, 1.0f32), (1.0e-40, 1.0e30), (1.0e30, 1.0e30)] {
+        let l = hug_grid([ui.GridTrack.Fr { n: a }, ui.GridTrack.Fr { n: b }], ["OK", "Cancel and discard"], 0.0)
+        assert std.f32.is_finite(l.nat[1].w) && l.nat[1].w >= 140.0
+        assert l.target[1].w >= 140.0 && l.target[1].w <= 1400.0
+        assert l.track_w[0] + l.track_w[1] <= 1400.0
+    }
+}
+
 test "sticky VList parks realized anchor header above clip top without altering measured height" {
     let app = feed()
     let w = ui.Scene.open<FeedMsg>(64, 300.0, 200.0)

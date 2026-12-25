@@ -435,7 +435,28 @@ pub fn content_h_laid(decl: ui.engine.Decl, i: u64, target: Vec<ui.Rect>) -> f32
     total + gaps(decl, i, count) + pad_y(pad_of(decl, i))
 }
 
-/// Grid `i`'s natural column widths: fixed tracks their width, the rest their widest cell.
+/// Fractional track `c`'s weight; `None` for the other tracks. Weights that are not finite and
+/// positive count as zero.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn fr_weight(decl: ui.engine.Decl, c: u64) -> Option<f32> {
+    if decl.tracks[c] is ui.GridTrack.Fr { n } { .Some(ui.nonneg_f32(n)) } else { .None }
+}
+
+/// The sum of the `Fr` weights among the `cols` tracks from `at`.
+@budget(max_heap_allocs: 0)
+priv fn fr_total(decl: ui.engine.Decl, at: u64, cols: u64) -> f32 {
+    let frs: f32 = 0.0
+    for c in at..at + cols {
+        if fr_weight(decl, c) is .Some(w) { frs = frs + w }
+    }
+    frs
+}
+
+/// Grid `i`'s natural column widths: fixed tracks their width, automatic ones their widest cell,
+/// and fractional ones their weight times the one unit that gives each at least its widest cell,
+/// so that `grow_w`, dividing by weight, narrows none of them. Without a positive weight,
+/// fractional tracks are as wide as their widest cell.
 @budget(max_heap_allocs: 0)
 priv fn fit_tracks(decl: ui.engine.Decl, i: u64, at: u64, cols: u64, mut laid: ui.engine.Laid) -> f32 {
     for c in 0..cols {
@@ -450,6 +471,23 @@ priv fn fit_tracks(decl: ui.engine.Decl, i: u64, at: u64, cols: u64, mut laid: u
                 if !(decl.tracks[c] is ui.GridTrack.Fixed { pt: _ }) { laid.track_w[c] = more(laid.track_w[c], laid.nat[j].w) }
                 k = k + 1
                 continue(decl.end[j].to_u64())
+            }
+        }
+    }
+    if fr_total(decl, at, cols) > 0.0 {
+        let unit: f32 = 0.0
+        for c in at..at + cols {
+            if fr_weight(decl, c) is .Some(w) && w > 0.0 {
+                let need = laid.track_w[c] / w
+                if need > unit { unit = if need < ui.MAX_LAYOUT_F32 { need } else { ui.MAX_LAYOUT_F32 } }
+            }
+        }
+        for c in at..at + cols {
+            if fr_weight(decl, c) is .Some(w) {
+                let wide = unit * w
+                laid.track_w[c] = if w > 0.0 {
+                    more(laid.track_w[c], if wide < ui.MAX_LAYOUT_F32 { wide } else { ui.MAX_LAYOUT_F32 })
+                } else { 0.0 }
             }
         }
     }
@@ -697,19 +735,17 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let a = at.to_u64()
             let n = cols.to_u64()
             let fixed: f32 = 0.0
-            let frs: f32 = 0.0
-            for c in 0..n {
-                if decl.tracks[a + c] is ui.GridTrack.Fr { n: weight } {
-                    let w = ui.nonneg_f32(weight)
-                    if w - w == 0.0 { frs = frs + w }
-                } else { fixed = fixed + laid.track_w[a + c] }
+            let frs = fr_total(decl, a, n)
+            for c in a..a + n {
+                if fr_weight(decl, c) is .None { fixed = fixed + laid.track_w[c] }
             }
             let left = ui.nonneg_f32(inner_w - fixed - gaps(decl, i, n))
-            if frs > 0.0 && frs - frs == 0.0 {
-                for c in 0..n {
-                    if decl.tracks[a + c] is ui.GridTrack.Fr { n: weight } {
-                        let w = ui.nonneg_f32(weight)
-                        laid.track_w[a + c] = if w - w == 0.0 { left * (w / frs) } else { 0.0 }
+            if frs > 0.0 {
+                for c in a..a + n {
+                    if fr_weight(decl, c) is .Some(w) {
+                        let share = left * (w / frs)
+                        // A grid as wide as `fit_w` asked falls short of a track only by rounding.
+                        laid.track_w[c] = if unnarrowed { more(share, laid.track_w[c]) } else { share }
                     }
                 }
             }
