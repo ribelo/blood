@@ -89,24 +89,29 @@ priv fn link_flag_value(args: Vec<str>, flag: str) -> Option<str> {
 
 /// One linker command line split at the dry run's probe object: the linker program, its fixed
 /// prefix (mode, emulation, `-platform_version`), the CRT objects before the object list, the
-/// search dirs, and the library tail that follows it.
+/// search dirs, the linker arguments placed between those dirs and the object, and the library
+/// tail that follows it.
 @derive(Eq, bind.Pack)
 priv struct ClangLinkerProbe {
     prog: str
     prefix: Vec<str>
     head_objs: Vec<str>
     lib_dirs: Vec<str>
+    /// Arguments a driver wrapper puts before every input: the NixOS `clang` wrapper always adds
+    /// `-dynamic-linker=<path>` here, and `NIX_LDFLAGS_BEFORE` adds more.
+    pre_input: Vec<str>
     tail: Vec<str>
 }
 
 /// Parse the linker line of a `clang -###` dry run whose only input is `probe_input`: every token
 /// before `-o` is the fixed prefix, the non-flag paths after its value are CRT head objects, the
-/// `-L` run after them is the search path, and everything after `probe_input` is the library tail.
-/// Answers `None` for a line without `-o`, without the probe object, with a truncated
-/// prefix, or with a token between the search dirs and the probe object that belongs to no
-/// bucket: the recipe never drops an argument `clang` asked its linker for. It also answers
-/// `None` when a `"`- or ` "`-prefixed line before a matching linker line ends inside an unclosed
-/// double quote.
+/// `-L` run after them is the search path, the tokens left before `probe_input` are `pre_input`,
+/// and everything after `probe_input` is the library tail. Every token lands in one bucket, so a
+/// caller sees each argument `clang` asked its linker for. Answers `None` for a line without
+/// `-o`, without the probe object, with a truncated prefix, with a `pre_input` token no linker
+/// line holds (`-Wl,...`, `-Xlinker`), or with `pre_input` and a second `probe_input` (the first
+/// may be a flag's value, not the object). It also answers `None` when a `"`- or ` "`-prefixed
+/// line before a matching linker line ends inside an unclosed double quote.
 priv fn parse_clang_link_dry_run(output: str, probe_input: str) -> Option<ClangLinkerProbe> {
     for raw_line in output.split("\n") {
         let .Some(tokens) = tokenize_clang_dry_run_line(raw_line) else {
@@ -137,23 +142,28 @@ priv fn parse_clang_link_dry_run(output: str, probe_input: str) -> Option<ClangL
             lib_dirs.push(tokens[i][2u64..tokens[i].len].clone())
             i += 1
         }
-        let skip_from = i
+        let pre_input: Vec<str> = []
         while i < tokens.len() && tokens[i] != probe_input {
+            if tokens[i].starts_with("-Wl,") || tokens[i] == "-Xlinker" { return Option.None }
+            pre_input.push(tokens[i].clone())
             i += 1
         }
         if i >= tokens.len() { continue }
-        if i != skip_from { return Option.None }
         i += 1
         while i < tokens.len() {
             tail.push(tokens[i].clone())
             i += 1
         }
-        return Option.Some(ClangLinkerProbe { prog: tokens[0].clone(), prefix, head_objs, lib_dirs, tail })
+        if pre_input.len() > 0 && tail.contains(probe_input) { return Option.None }
+        return Option.Some(ClangLinkerProbe { prog: tokens[0].clone(), prefix, head_objs, lib_dirs, pre_input, tail })
     }
     Option.None
 }
 
-/// One `clang -###` dry run of a link whose only input is the probe object.
+/// One `clang -###` dry run of a link whose only input is the probe object, for a direct linker
+/// recipe. Answers `None` when the line holds `pre_input` arguments: a recipe has no place for
+/// them, and they come from a wrapper whose environment no recipe key binds, so that link keeps the
+/// `clang` driver.
 priv fn probe_clang_linker(cc_prog: str, target: Target, extra: Vec<str>, out_tmp: str) -> Option<ClangLinkerProbe> needs { std.os.Libc } {
     let cmd = std.sys.command(cc_prog)
     cmd.env = .Some(cc_scrubbed_env())
@@ -168,7 +178,9 @@ priv fn probe_clang_linker(cc_prog: str, target: Target, extra: Vec<str>, out_tm
         try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return Option.None }
     }
     if exit_code(out.status) != 0 { return Option.None }
-    parse_clang_link_dry_run("${out.stdout}\n${out.stderr}", DIRECT_LD_PROBE_INPUT)
+    let Option.Some(probe) = parse_clang_link_dry_run("${out.stdout}\n${out.stderr}", DIRECT_LD_PROBE_INPUT) else { return Option.None }
+    if probe.pre_input.len() > 0 { return Option.None }
+    Option.Some(probe)
 }
 
 /// The dirs among `dirs` that exist here, in order and once each. Shared by the Darwin and

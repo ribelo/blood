@@ -1913,7 +1913,7 @@ test "lld: live .Absent proves default ELF linker via scrubbed clang -### and fa
         dlt_write_exec(lldt_p(bin, "ld.lld-18"), "#!/bin/sh\nexit 0\n")?
         std.os.symlink("ld.lld-18", lldt_p(bin, "ld.lld"))?
         let clang = lldt_p(bin, "clang-99")
-        let script = "#!/bin/sh\nif [ -n \"$${CPATH+x}\" ]; then exit 9; fi\nsaw_dry=0\nsaw_tgt=0\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    -###) saw_dry=1 ;;\n    --target=x86_64-unknown-linux-gnu) saw_tgt=1 ;;\n  esac\ndone\nif [ \"$$saw_dry\" != 1 ] || [ \"$$saw_tgt\" != 1 ]; then exit 8; fi\nemit() { printf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"/dev/null\"\\n' \"$$1\" >&2; }\ncase \"$${LLDT_ABSENT_MODE:-ok}\" in\n  ok) emit ${q_ld_a} ;;\n  bfd) emit ${q_ld_bfd} ;;\n  cp) emit ${q_cp_ld} ;;\n  cp_cross) emit ${q_cp_cross} ;;\n  cp_triple) emit ${q_cp_triple} ;;\n  other_cross) emit ${q_other_cross} ;;\n  other_triple) emit ${q_other_triple} ;;\n  cfg_err) printf 'Configuration file: /etc/clang/clang.cfg\\n' >&2; emit ${q_ld_a} ;;\n  cfg_out) printf 'Configuration file: /etc/clang/clang.cfg\\n'; emit ${q_ld_a} ;;\n  bad_utf8) printf '\\377\\n' >&2; emit ${q_ld_a} ;;\n  bare) emit ld ;;\n  nonexec) emit ${q_ld_noexec} ;;\n  fail) emit ${q_ld_a}; exit 1 ;;\n  split_lf) printf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"-L/no/such\\n %s -m elf_x86_64 -o /dev/null /dev/null\\n\" \"/dev/null\"\\n' ${q_ld_bfd} ${q_ld_a} >&2 ;;\n  unquoted) printf ' %s -m elf_x86_64 -o /dev/null /dev/null\\n' ${q_ld_a} >&2 ;;\n  dup_job) emit ${q_ld_a}; emit ${q_ld_bfd} ;;\nesac\nexit 0\n"
+        let script = "#!/bin/sh\nif [ -n \"$${CPATH+x}\" ]; then exit 9; fi\nsaw_dry=0\nsaw_tgt=0\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    -###) saw_dry=1 ;;\n    --target=x86_64-unknown-linux-gnu) saw_tgt=1 ;;\n  esac\ndone\nif [ \"$$saw_dry\" != 1 ] || [ \"$$saw_tgt\" != 1 ]; then exit 8; fi\nemit() { printf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"/dev/null\"\\n' \"$$1\" >&2; }\ncase \"$${LLDT_ABSENT_MODE:-ok}\" in\n  ok) emit ${q_ld_a} ;;\n  bfd) emit ${q_ld_bfd} ;;\n  cp) emit ${q_cp_ld} ;;\n  cp_cross) emit ${q_cp_cross} ;;\n  cp_triple) emit ${q_cp_triple} ;;\n  other_cross) emit ${q_other_cross} ;;\n  other_triple) emit ${q_other_triple} ;;\n  cfg_err) printf 'Configuration file: /etc/clang/clang.cfg\\n' >&2; emit ${q_ld_a} ;;\n  cfg_out) printf 'Configuration file: /etc/clang/clang.cfg\\n'; emit ${q_ld_a} ;;\n  bad_utf8) printf '\\377\\n' >&2; emit ${q_ld_a} ;;\n  bare) emit ld ;;\n  nonexec) emit ${q_ld_noexec} ;;\n  fail) emit ${q_ld_a}; exit 1 ;;\n  split_lf) printf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"-L/no/such\\n %s -m elf_x86_64 -o /dev/null /dev/null\\n\" \"/dev/null\"\\n' ${q_ld_bfd} ${q_ld_a} >&2 ;;\n  nixos) printf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"-L/lib\" \"-rpath\" \"/AAA\" \"-dynamic-linker=/nix/store/g-glibc/lib/ld-linux-x86-64.so.2\" \"/dev/null\" \"-lc\"\\n' ${q_ld_a} >&2 ;;\n  nixos_no_input) printf ' \"%s\" \"-m\" \"elf_x86_64\" \"-o\" \"/dev/null\" \"-L/lib\" \"-dynamic-linker=/ld.so\" \"-lc\"\\n' ${q_ld_a} >&2 ;;\n  unquoted) printf ' %s -m elf_x86_64 -o /dev/null /dev/null\\n' ${q_ld_a} >&2 ;;\n  dup_job) emit ${q_ld_a}; emit ${q_ld_bfd} ;;\nesac\nexit 0\n"
         dlt_write_exec(clang, script)?
 
         // Set CPATH so the shim verifies `probe_default_elf_linker` uses `cc_scrubbed_env()`.
@@ -1933,6 +1933,10 @@ test "lld: live .Absent proves default ELF linker via scrubbed clang -### and fa
         let r_ok = resolve_elf_lld_query(base_q, .WithHostProbe)
         assert r_ok.lld == .Absent
         assert r_ok.program == .Some(ld_a.clone())
+
+        // The NixOS `clang` wrapper puts linker flags between the search dirs and the object.
+        host_setenv("LLDT_ABSENT_MODE", "nixos")
+        assert resolve_elf_lld_query(base_q, .WithHostProbe).program == .Some(ld_a.clone())
 
         // Non-`ld` default linker (e.g. CLANG_DEFAULT_LINKER=bfd) is not blocked by `cp/ld`.
         host_setenv("LLDT_ABSENT_MODE", "bfd")
@@ -1989,7 +1993,7 @@ test "lld: live .Absent proves default ELF linker via scrubbed clang -### and fa
         // Active config files, invalid UTF-8, slashless names, non-exec targets, and errors fail closed.
         for bad_mode in [
             "cfg_err", "cfg_out", "bad_utf8", "bare", "nonexec", "fail", "split_lf", "unquoted",
-            "dup_job",
+            "dup_job", "nixos_no_input",
         ] {
             host_setenv("LLDT_ABSENT_MODE", bad_mode)
             assert resolve_elf_lld_query(base_q, .WithHostProbe).program is .None

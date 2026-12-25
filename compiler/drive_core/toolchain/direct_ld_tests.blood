@@ -9,6 +9,14 @@ priv const P1C_ELF_PIE_DRY_RUN: str = " \"/bin/ld.lld-23\" \"-z\" \"relro\" \"--
 /// root, the probe object and `libSystem`.
 priv const P1C_DARWIN_DRY_RUN: str = " \"/usr/bin/ld\" \"-demangle\" \"-lto_library\" \"/X/libLTO.dylib\" \"-dynamic\" \"-arch\" \"arm64\" \"-platform_version\" \"macos\" \"15.0.0\" \"15.2.0\" \"-syslibroot\" \"/X/MacOSX.sdk\" \"-mllvm\" \"-enable-linkonceodr-outlining\" \"-o\" \"/tmp/p.bin\" \"-L/usr/local/lib\" \"/dev/null\" \"-lSystem\""
 
+/// The `clang -###` line of the NixOS 21.1.8 `clang` wrapper with no `lld` on `PATH`, store hashes
+/// shortened: the wrapper's `-Wl,-dynamic-linker=<path>` lands before the probe object.
+priv const P1C_NIXOS_DRY_RUN: str = " \"/nix/store/b-binutils-wrapper-2.46/bin/ld\" \"--hash-style=gnu\" \"--eh-frame-hdr\" \"-m\" \"elf_x86_64\" \"-pie\" \"-o\" \"/dev/null\" \"/nix/store/g-glibc-2.44/lib/Scrt1.o\" \"/nix/store/g-glibc-2.44/lib/crti.o\" \"/nix/store/c-gcc-16.2.0/lib/crtbeginS.o\" \"-L/nix/store/g-glibc-2.44/lib\" \"-L/lib\" \"-dynamic-linker=/nix/store/g-glibc-2.44/lib/ld-linux-x86-64.so.2\" \"/dev/null\" \"-lgcc\" \"-lc\" \"/nix/store/g-glibc-2.44/lib/crtn.o\""
+
+/// The same wrapper with `NIX_LDFLAGS_BEFORE="-L/pre -rpath /AAA -z now"` and
+/// `NIX_LDFLAGS="-rpath /BBB"`.
+priv const P1C_NIXOS_BEFORE_DRY_RUN: str = " \"/nix/store/b-binutils-wrapper-2.46/bin/ld\" \"-m\" \"elf_x86_64\" \"-pie\" \"-o\" \"/dev/null\" \"/nix/store/g-glibc-2.44/lib/Scrt1.o\" \"-L/lib\" \"-L/pre\" \"-rpath\" \"/AAA\" \"-z\" \"now\" \"-dynamic-linker=/nix/store/g-glibc-2.44/lib/ld-linux-x86-64.so.2\" \"/dev/null\" \"-rpath\" \"/BBB\" \"-lc\" \"/nix/store/g-glibc-2.44/lib/crtn.o\""
+
 priv fn p1c_index_of(xs: Vec<str>, want: str) -> i64 {
     let i: u64 = 0
     while i < xs.len() {
@@ -88,10 +96,47 @@ test "drive test_runner: direct ld parses clang -### into prefix, CRT objects, s
     assert link_flag_value(ld.prefix.clone(), "-arch") is Option.Some("arm64")
     assert ld.lib_dirs.len() == 1 && ld.lib_dirs[0] == "/usr/local/lib"
 
-    // A token between the search dirs and the probe object belongs to no bucket; the recipe
-    // refuses the line rather than silently dropping an argument clang gave its linker.
+    assert pie.pre_input.len() == 0 && ld.pre_input.len() == 0
+
+    // A driver-only spelling never reaches a real linker line, so the parser refuses it.
     let dropped = " \"/usr/bin/ld\" \"-arch\" \"arm64\" \"-o\" \"/tmp/p.bin\" \"-L/usr/local/lib\" \"-Wl,-bad\" \"/dev/null\" \"-lSystem\""
     assert parse_clang_link_dry_run(dropped, "/dev/null") is Option.None
+}
+
+test "drive_core: clang -### parser keeps the NixOS wrapper's flags before the probe object" {
+    let .Some(plain) = parse_clang_link_dry_run(P1C_NIXOS_DRY_RUN, DIRECT_LD_PROBE_INPUT) else { return assert false }
+    assert plain.prog == "/nix/store/b-binutils-wrapper-2.46/bin/ld"
+    assert plain.head_objs.len() == 3
+    assert plain.lib_dirs == ["/nix/store/g-glibc-2.44/lib", "/lib"]
+    assert plain.pre_input == ["-dynamic-linker=/nix/store/g-glibc-2.44/lib/ld-linux-x86-64.so.2"]
+    assert plain.tail == ["-lgcc", "-lc", "/nix/store/g-glibc-2.44/lib/crtn.o"]
+
+    let .Some(before) = parse_clang_link_dry_run(P1C_NIXOS_BEFORE_DRY_RUN, DIRECT_LD_PROBE_INPUT) else { return assert false }
+    assert before.lib_dirs == ["/lib", "/pre"]
+    assert before.pre_input == ["-rpath", "/AAA", "-z", "now", "-dynamic-linker=/nix/store/g-glibc-2.44/lib/ld-linux-x86-64.so.2"]
+    assert before.tail == ["-rpath", "/BBB", "-lc", "/nix/store/g-glibc-2.44/lib/crtn.o"]
+
+    // A flag whose value spells the probe object leaves the split ambiguous.
+    let ambiguous = " \"/bin/ld\" \"-m\" \"elf_x86_64\" \"-o\" \"/tmp/p\" \"-L/lib\" \"-Map\" \"/dev/null\" \"/dev/null\" \"-lc\""
+    assert parse_clang_link_dry_run(ambiguous, DIRECT_LD_PROBE_INPUT) is .None
+    // Wrapper flags without the probe object, or with an unclosed quote, stay unparsed.
+    let missing = " \"/bin/ld\" \"-m\" \"elf_x86_64\" \"-o\" \"/tmp/p\" \"-L/lib\" \"-dynamic-linker=/ld.so\" \"-lc\""
+    assert parse_clang_link_dry_run(missing, DIRECT_LD_PROBE_INPUT) is .None
+    let unclosed = " \"/bin/ld\" \"-m\" \"elf_x86_64\" \"-o\" \"/tmp/p\" \"-dynamic-linker=/ld.so \"/dev/null\" \"-lc\""
+    assert parse_clang_link_dry_run(unclosed, DIRECT_LD_PROBE_INPUT) is .None
+}
+
+test "drive_core: a direct linker recipe refuses wrapper flags before the probe object" {
+    if std.os.windows() { return }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood-pre-input")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let cc = "$dir/clang"
+        dlt_write_exec(cc, "#!/bin/sh\ncat <<'EOF' >&2\n$P1C_ELF_PIE_DRY_RUN\nEOF\n")?
+        assert probe_clang_linker(cc, LINUX_X64, [], "$dir/out") is .Some
+        dlt_write_exec(cc, "#!/bin/sh\ncat <<'EOF' >&2\n$P1C_NIXOS_DRY_RUN\nEOF\n")?
+        assert probe_clang_linker(cc, LINUX_X64, [], "$dir/out") is .None
+    }
 }
 
 priv fn check_elf_full_relro(tc: ElfLldToolchain, elf: Target, purpose: EmitPurpose, kind: LinkKind) {
