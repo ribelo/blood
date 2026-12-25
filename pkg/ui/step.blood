@@ -3734,7 +3734,8 @@ pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app:
     drv.edited()
 }
 
-/// Cycle confirmed, still-admitted controls, wrapping in either direction.
+/// Cycle confirmed, still-admitted controls, wrapping in either direction. Controls in a decorative
+/// subtree are never a stop, but cycling still continues from one that holds focus.
 @budget(max_heap_allocs: 0)
 fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
     let table = w.latch.routes()
@@ -3743,12 +3744,14 @@ fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
     let seen = w.eph.focus.is_none()
     for k in 0..n {
         let i = if reverse { n - k - 1 } else { k }
-        let target = w.routing.displayed.tabs[i]
-        let p = ui.authority.Pick { stamp: table.stamp, target }
+        let tab = w.routing.displayed.tabs[i]
+        let p = ui.authority.Pick { stamp: table.stamp, target: tab.target }
         if ui.authority.admit(w.authority, p) is .None { continue }
-        let id = ui.Id { bits: target.owner.key }
-        if first.is_none() { first = id }
-        if seen { return id }
+        let id = ui.Id { bits: tab.target.owner.key }
+        if tab.stop {
+            if first.is_none() { first = id }
+            if seen { return id }
+        }
         if id == w.eph.focus { seen = true }
     }
     first

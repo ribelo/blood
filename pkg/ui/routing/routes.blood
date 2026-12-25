@@ -117,6 +117,12 @@ pub struct DisplayedField {
 @derive(Copy, Eq)
 pub struct DisplayedKey { node: u32, overlay: bool, occluded: bool = false }
 
+/// One displayed control in declaration order. `stop` is false inside a `View.decorative` subtree:
+/// such a control has no accessibility node, so Tab passes over it while pointer, `Activate` and
+/// programmatic focus still reach it.
+@derive(Copy, Eq)
+pub struct DisplayedTab { target: ui.authority.Target, stop: bool }
+
 pub struct FrameData {
     block: Option<u64> = .None
     focus: Option<ui.authority.Target> = .None
@@ -127,7 +133,7 @@ pub struct FrameData {
     priv focused_field_layer: Option<DisplayedKey> = .None
     focused_input: Option<FocusedInputRoute> = .None
     top_modal: Option<u32> = .None
-    tabs: Vec<ui.authority.Target>
+    tabs: Vec<DisplayedTab>
     scrolls: Vec<ScrollRange>
     editors: Vec<EditorTarget>
     fields: Vec<DisplayedField>
@@ -269,7 +275,7 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
 }
 
 fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
-    fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
+    fields: [FieldBinding], stops: [ui.authority.GlyphStop], tab_stop: bool, mut slide: u64) {
     let rect = h.at
     let area = if ui.has_clip_radii(h.clip_radii.to_array()) {
         ui.authority.Region {
@@ -303,7 +309,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     if target.window != r.window { return }
     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
-    if h.kind is .Button { r.staged.tabs.push(target) }
+    if h.kind is .Button { r.staged.tabs.push(DisplayedTab { target, stop: tab_stop }) }
     if h.kind is .Scroll {
         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
     } else if target.action == Action.Field.to_u32() {
@@ -463,7 +469,20 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.overlays.clear()
     r.backdrops.clear()
     let slide: u64 = 0u64
-    for h in hits { push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide) }
+    // Hits and marks share preorder, so one cursor finds each hit's decorative ancestry.
+    let mark: u64 = 0u64
+    let decorative_until: u64 = 0u64
+    for h in hits {
+        let node = h.node.to_u64()
+        while mark < d.marks.len() && d.marks[mark].node.to_u64() <= node {
+            if d.marks[mark].decorative {
+                let end = d.end[d.marks[mark].node.to_u64()].to_u64()
+                if end > decorative_until { decorative_until = end }
+            }
+            mark += 1u64
+        }
+        push_region(mut r, h, m, d, laid, shown, fields, stops, node >= decorative_until, mut slide)
+    }
     // Reserve the maximum number of hover recipients outside pointer dispatch.
     r.hover_path.clear()
     r.published_path.clear()
@@ -598,7 +617,7 @@ fn Routing.clear_provisional_focus(mut r: Routing) {
 
 @budget(max_heap_allocs: 0)
 fn Routing.staged_has_tab(r: Routing, target: ui.authority.Target) -> bool {
-    for t in r.staged.tabs { if t == target { return true } }
+    for t in r.staged.tabs { if t.target == target { return true } }
     false
 }
 

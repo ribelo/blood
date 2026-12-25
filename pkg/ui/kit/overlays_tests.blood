@@ -266,6 +266,74 @@ test "popover backdrop click dismisses when dismiss_on_outside is true" {
     assert !app.popover_open && app.popover_closes == 1u64
 }
 
+@derive(Eq, Show, Copy)
+priv enum ModalKind { Dialog, Drawer, Popover }
+
+@derive(Eq, Show, Copy)
+priv enum ModalMsg { Behind, Close, First, Second }
+
+@derive(Copy)
+priv struct ModalApp { kind: ModalKind, last: Option<ModalMsg> = .None }
+
+priv fn modal_body(mut v: ui.View<ModalMsg>) {
+    v.button("first", "First", .First)
+    v.button("second", "Second", .Second)
+}
+
+priv fn modal_app_draw(s: ModalApp, mut v: ui.View<ModalMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button_box("behind", "Behind", .Fixed(120.0), .Fixed(36.0), ui.StyleId.none(), .Behind)
+        match s.kind {
+            .Dialog => ui.kit.dialog(mut v, "m", true, "Title", .Dark, .Close, modal_body)
+            .Drawer => ui.kit.drawer(mut v, "m", true, "Title", .Dark, ui.kit.DrawerSpec {}, .Close, modal_body)
+            .Popover => ui.kit.popover(mut v, "m", true, .Dark, ui.kit.PopoverConfig {}, .Close, modal_body)
+        }
+    }
+}
+
+priv fn modal_app_on(mut s: ModalApp, move msg: ModalMsg, move cmds: ui.Cmds<ModalMsg>) -> ui.Cmds<ModalMsg> {
+    s.last = .Some(msg)
+    cmds
+}
+
+priv fn check_modal_tab_order(kind: ModalKind) {
+    let text = ui.OutlineText {}
+    let backdrop = ui.key("root").child("m").child("backdrop")
+    let app = ModalApp { kind }
+    let w = ui.Scene.open<ModalMsg>(64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, text, modal_app_draw)
+    assert w.a11y.node(backdrop) is .None
+
+    // First, Second, then wrap to First: every stop is a control assistive tech can name.
+    let order: [ModalMsg; 3] = [.First, .Second, .First]
+    for want in order {
+        w.input_with(mut app, .Key { key: .Tab }, modal_app_draw, modal_app_on)
+        w.input_with(mut app, .Key { key: .Enter }, modal_app_draw, modal_app_on)
+        assert app.last == .Some(want)
+        assert w.a11y.node(w.eph.focus) is .Some(_)
+    }
+    w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods { shift: true } }, modal_app_draw, modal_app_on)
+    w.input_with(mut app, .Key { key: .Enter }, modal_app_draw, modal_app_on)
+    assert app.last == .Some(.Second)
+
+    // The click lands over the button behind, outside every panel.
+    w.input_with(mut app, .Down { x: 60.0, y: 18.0 }, modal_app_draw, modal_app_on)
+    w.input_with(mut app, .Up { x: 60.0, y: 18.0 }, modal_app_draw, modal_app_on)
+    assert app.last == .Some(.Close)
+    // Tab from the clicked backdrop enters the modal.
+    w.input_with(mut app, .Key { key: .Tab }, modal_app_draw, modal_app_on)
+    w.input_with(mut app, .Key { key: .Enter }, modal_app_draw, modal_app_on)
+    assert app.last == .Some(.First)
+}
+
+test "Tab skips the dialog backdrop while a click on it still closes" { check_modal_tab_order(.Dialog) }
+
+test "Tab skips the drawer backdrop while a click on it still closes" { check_modal_tab_order(.Drawer) }
+
+test "Tab skips the popover backdrop while a click on it still closes" { check_modal_tab_order(.Popover) }
+
 test "TooltipState handles delay, cooldown instant reopen, cancel, and u32.MAX overflow" {
     let cfg = ui.kit.TooltipConfig { open_delay_ms: 400u32, cooldown_ms: 250u32 }
     let s = ui.kit.TooltipState.new()

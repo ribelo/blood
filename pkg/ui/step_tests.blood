@@ -242,6 +242,40 @@ test "hit_at tests overlays before later base nodes and blocks clicks and wheels
     assert w.eph.scroll_of(ui.key("root").child("base_scroll")) == 25.0
 }
 
+priv fn decorative_tabs_draw(_s: u64, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.button("a", "A", 1u64)
+        v.col("ornament", ui.Box { h: .Hug }) { mut v =>
+            v.decorative()
+            v.button("inner", "Inner", 2u64)
+        }
+        v.button("b", "B", 3u64)
+    }
+}
+
+priv fn decorative_tabs_on(mut s: u64, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { s = msg; cmds }
+
+test "Tab passes over a decorative subtree and continues in order from a focus inside it" {
+    let w = ui.Scene.open<u64>(32, 200.0, 200.0)
+    let sh = ui.FakeShell {}
+    let s = 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, decorative_tabs_draw)
+    let root = ui.key("root")
+    let inner = root.child("ornament").child("inner")
+    for want in [root.child("a"), root.child("b"), root.child("a")] {
+        w.input_with(mut s, .Key { key: .Tab }, decorative_tabs_draw, decorative_tabs_on)
+        assert w.eph.focus == want
+    }
+    // Explicit focus still works; Tab and Shift+Tab leave it for its neighbours.
+    w.input_with(mut s, .Focus { id: inner }, decorative_tabs_draw, decorative_tabs_on)
+    assert w.eph.focus == inner
+    w.input_with(mut s, .Key { key: .Tab }, decorative_tabs_draw, decorative_tabs_on)
+    assert w.eph.focus == root.child("b")
+    w.input_with(mut s, .Focus { id: inner }, decorative_tabs_draw, decorative_tabs_on)
+    w.input_with(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } }, decorative_tabs_draw, decorative_tabs_on)
+    assert w.eph.focus == root.child("a")
+}
+
 @derive(Eq, Show, Copy)
 pub enum FocusMsg { A, Dis, GroupDis, Fade, ClippedBtn, C, Reveal }
 
