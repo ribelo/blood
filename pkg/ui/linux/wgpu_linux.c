@@ -6,6 +6,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include "../ui_ime.h"
+#include "../ui_bidi.h"
 
 // Direct single-pass HarfBuzz/FreeType/Fontconfig measurement whenever those headers are in the
 // include path (every real desktop Linux build), unless -DUI_LINUX_MEASURE_DIRECT_HB=0 is set.
@@ -2563,24 +2564,33 @@ float ui_text_measure(
     }
     if (fb == f) fb = NULL;
 
-    hb_buffer_clear_contents(g_measure.buf);
-    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
-    hb_buffer_guess_segment_properties(g_measure.buf);
-    hb_shape(f->hb, g_measure.buf, NULL, 0);
-    unsigned int count = 0;
-    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
-    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+    // The runs shape() in text_linux.c draws, so a mixed line is as wide as it is measured.
+    uint32_t len = (uint32_t)text_len;
+    uint8_t *levels = ui_bidi_needed(text, len) ? malloc(len) : NULL;
+    if (levels) (void)ui_bidi_resolve(text, len, levels);
     double w_px = 0.0;
-    for (unsigned int i = 0; i < count; i++) {
-        if (info[i].codepoint == 0u && fb && fb->used) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
-            if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                w_px += (double)fb->ft->glyph->advance.x / 64.0;
-                continue;
+    for (uint32_t r0 = 0u, r1; r0 < len; r0 = r1) {
+        r1 = ui_bidi_run_end(levels, r0, len);
+        hb_buffer_clear_contents(g_measure.buf);
+        hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)len, r0, (int)(r1 - r0));
+        hb_buffer_set_direction(g_measure.buf, levels && (levels[r0] & 1u) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+        hb_buffer_guess_segment_properties(g_measure.buf);
+        hb_shape(f->hb, g_measure.buf, NULL, 0);
+        unsigned int count = 0;
+        const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
+        const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            if (info[i].codepoint == 0u && fb && fb->used) {
+                FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, len, info[i].cluster));
+                if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                    w_px += (double)fb->ft->glyph->advance.x / 64.0;
+                    continue;
+                }
             }
+            w_px += (double)pos[i].x_advance / 64.0;
         }
-        w_px += (double)pos[i].x_advance / 64.0;
     }
+    free(levels);
     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
     if (cacheable) {
         ui_measure_width_store(

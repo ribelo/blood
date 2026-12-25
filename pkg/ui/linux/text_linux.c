@@ -2,10 +2,13 @@
 // shaped into 32-byte GlyphInst against one R8 2048x2048 atlas in 4 subpixel bins, the same
 // instances, clip rects and layout rules metal_mac.m makes with CoreText (single lines centred on
 // their rect with an ellipsis when they overflow it, and runs taller than 2.2 lines wrapped at
-// 1.0 times the face's line height with no paragraph spacing).
+// 1.0 times the face's line height with no paragraph spacing). A paragraph with right-to-left text
+// is shaped one ui_bidi.h level run at a time and kept in reading order, so lines break and overflow
+// at their logical end; emit_visual puts each line in the order it is seen.
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include "../ui_ime.h"
+#include "../ui_bidi.h"
 #include "../ui_clips.h"
 #if UI_LINUX_HAS_TEXT
 UI_LINUX_DEP_LIB("harfbuzz");
@@ -73,11 +76,15 @@ typedef struct {
 } GlyphEntry;
 
 // One shaped glyph: its id in its face (the fallback face when fb), its advance and offsets in pixels.
+// level is its UAX #9 level, and line_end says it takes the paragraph's level at the end of a line (L1);
+// both are zero in a paragraph with no right-to-left text.
 typedef struct {
     uint32_t gid;
     uint32_t cluster;
     float    adv, dx, dy;
     bool     fb;
+    uint8_t  level;
+    bool     line_end;
 } Shaped;
 
 // One cached shaped run: keyed by (font_key, fb_key, byte_len, bytes[0..byte_len]).
@@ -91,6 +98,7 @@ typedef struct {
     uint32_t glyph_count;
     float    width_px;
     void    *buf;
+    bool     rtl;
     bool     used;
 } ShapeEntry;
 
@@ -446,9 +454,52 @@ static uint32_t ensure_shaped(UiText *t, uint32_t need) {
     return need;
 }
 
+// Shapes s[r0..r1], one run of one level of the paragraph s[0..len], and appends its glyphs to the
+// n in t->shaped in reading order. levels is NULL for a paragraph with no right-to-left text.
+// Answers the new glyph count, and clears *whole when memory ran out for some of them.
+static uint32_t shape_run(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const uint8_t *levels,
+                          uint32_t r0, uint32_t r1, uint32_t n, float *width_px, bool *whole) {
+    uint8_t level = levels ? levels[r0] : 0u;
+    hb_buffer_clear_contents(t->buf);
+    // The whole paragraph goes along as context, so Arabic letters join as they do in it.
+    hb_buffer_add_utf8(t->buf, (const char *)s, (int)len, r0, (int)(r1 - r0));
+    hb_buffer_set_direction(t->buf, (level & 1u) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    hb_buffer_guess_segment_properties(t->buf);
+    hb_shape(f->hb, t->buf, NULL, 0);
+    // HarfBuzz answers a right-to-left run left to right. The glyphs of one cluster keep that order.
+    if (level & 1u) hb_buffer_reverse_clusters(t->buf);
+    unsigned int count = 0;
+    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
+    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
+    uint32_t end = ensure_shaped(t, n + (uint32_t)count);
+    if (end != n + (uint32_t)count) *whole = false;
+    float w = *width_px;
+    for (uint32_t i = 0; n < end; i++, n++) {
+        Shaped g = {
+            .gid = info[i].codepoint, .cluster = info[i].cluster,
+            .adv = (float)pos[i].x_advance / 64.0f,
+            .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
+        };
+        if (g.gid == 0 && fb) {
+            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(s, len, g.cluster));
+            if (fg && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+                g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
+            }
+        }
+        g.level = level;
+        g.line_end = levels && ui_bidi_resets_at_line_end(ui_utf8_scalar_at(s, len, g.cluster));
+        t->shaped[n] = g;
+        w += g.adv;
+    }
+    *width_px = w;
+    return n;
+}
+
 // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
-// and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
+// and, through width_px, their whole advance, and returns the glyphs in *out_glyphs, in reading
+// order. *rtl says the paragraph is right-to-left.
+static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs, bool *rtl) {
+    *rtl = false;
     if (!s || len == 0u) {
         *width_px = 0.0f;
         *out_glyphs = t->shaped;
@@ -467,6 +518,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 memcmp(shape_entry_bytes(&set[way]), s, (size_t)len) == 0) {
                 set[way].last_use = ++t->clock;
                 *width_px = set[way].width_px;
+                *rtl = set[way].rtl;
                 *out_glyphs = set[way].glyph_count > 0u ? shape_entry_glyphs(&set[way]) : t->shaped;
                 return set[way].glyph_count;
             }
@@ -477,35 +529,20 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             }
         }
     }
-    hb_buffer_clear_contents(t->buf);
     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
-    int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
-    hb_buffer_guess_segment_properties(t->buf);
-    hb_shape(f->hb, t->buf, NULL, 0);
-    unsigned int count = 0;
-    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
-    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
-    uint32_t n = ensure_shaped(t, (uint32_t)count);
+    uint32_t hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len;
+    uint8_t *levels = ui_bidi_needed(s, hb_len) ? malloc(hb_len) : NULL;
+    if (levels) *rtl = ui_bidi_resolve(s, hb_len, levels);
+    uint32_t n = 0u;
     float w = 0.0f;
-    for (uint32_t i = 0; i < n; i++) {
-        Shaped g = {
-            .gid = info[i].codepoint, .cluster = info[i].cluster,
-            .adv = (float)pos[i].x_advance / 64.0f,
-            .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
-            .fb = false,
-        };
-        if (g.gid == 0 && fb) {
-            FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(s, len, g.cluster));
-            if (fg && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-                g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
-            }
-        }
-        t->shaped[i] = g;
-        w += g.adv;
+    bool whole = true;
+    for (uint32_t r0 = 0u, r1; r0 < hb_len; r0 = r1) {
+        r1 = ui_bidi_run_end(levels, r0, hb_len);
+        n = shape_run(t, f, fb, s, hb_len, levels, r0, r1, n, &w, &whole);
     }
+    free(levels);
     *width_px = w;
-    if (cacheable && victim && count <= SHAPE_CACHE_MAX_GLYPHS && n == count) {
+    if (cacheable && victim && whole && n <= SHAPE_CACHE_MAX_GLYPHS) {
         size_t glyph_bytes = (size_t)n * sizeof(Shaped);
         size_t total = glyph_bytes + (size_t)len;
         void *raw = malloc(total);
@@ -517,7 +554,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 .hash = key_hash, .last_use = ++t->clock,
                 .font_key = f->key, .fb_key = fb_key,
                 .byte_len = len, .glyph_count = n, .width_px = w,
-                .buf = raw, .used = true,
+                .buf = raw, .rtl = *rtl, .used = true,
             };
             *out_glyphs = n > 0u ? shape_entry_glyphs(victim) : t->shaped;
             return n;
@@ -567,14 +604,63 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
     g->clip_ix = em->clip_ix;
 }
 
-// Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.
-static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const Shaped *shaped, uint32_t i0, uint32_t i1, float x_px, float base_px) {
+// Shaped glyphs [i0, i1) from pen x_px on the baseline base_px. Answers the pen after them.
+static float emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const Shaped *shaped, uint32_t i0, uint32_t i1, float x_px, float base_px) {
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &shaped[i];
         emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }
+    return pen;
+}
+
+// The end of the piece at glyph i that a line may not cut. Glyphs in a left-to-right run are cut
+// one by one. In a right-to-left run a cluster stays whole: its marks come before its base.
+static uint32_t piece_end(const Shaped *shaped, uint32_t i, uint32_t n) {
+    uint32_t end = i + 1u;
+    if (shaped[i].level & 1u) {
+        while (end < n && shaped[end].cluster == shaped[i].cluster) end++;
+    }
+    return end;
+}
+
+static float piece_advance(const Shaped *shaped, uint32_t i, uint32_t end) {
+    float a = shaped[i].adv;
+    while (++i < end) a += shaped[i].adv;
+    return a;
+}
+
+// One line, shaped glyphs [i0, i1) in reading order, drawn in visual order (UAX #9 L1 and L2) from
+// pen x_px. Levels go no higher than 2, so L2 is one walk: level 0 runs forward, and a stretch above
+// it runs backward, cluster by cluster, but for its level 2 runs, which run forward. Answers the pen
+// after the line.
+static float emit_visual(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const Shaped *shaped, uint32_t i0, uint32_t i1, bool rtl, float x_px, float base_px) {
+    // L1: the spaces that end the line take the paragraph's level.
+    uint32_t tail = i1;
+    while (tail > i0 && shaped[tail - 1u].line_end) tail--;
+    #define LEVEL_AT(ix) ((ix) < tail ? shaped[ix].level : (rtl ? 1u : 0u))
+    float pen = x_px;
+    for (uint32_t i = i0, j; i < i1; i = j) {
+        bool plain = LEVEL_AT(i) == 0u;
+        j = i + 1u;
+        while (j < i1 && (LEVEL_AT(j) == 0u) == plain) j++;
+        if (plain) {
+            pen = emit_range(t, em, f, fb, shaped, i, j, pen, base_px);
+            continue;
+        }
+        for (uint32_t end = j, at; end > i; end = at) {
+            at = end - 1u;
+            if (LEVEL_AT(at) == 2u) {
+                while (at > i && LEVEL_AT(at - 1u) == 2u) at--;
+            } else {
+                while (at > i && shaped[at - 1u].cluster == shaped[at].cluster) at--;
+            }
+            pen = emit_range(t, em, f, fb, shaped, at, end, pen, base_px);
+        }
+    }
+    #undef LEVEL_AT
+    return pen;
 }
 
 static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
@@ -582,17 +668,24 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
     float tw = 0.0f;
     const Shaped *shaped = NULL;
-    uint32_t n = shape(t, f, fb, s, len, &tw, &shaped);
+    bool rtl = false;
+    uint32_t n = shape(t, f, fb, s, len, &tw, &shaped, &rtl);
     uint32_t keep = n;
     uint32_t ell = 0;
+    float ell_adv = 0.0f;
     if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
         // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
-        float ell_adv = 0.0f;
         ell = FT_Get_Char_Index(f->ft, 0x2026u);
         if (ell && FT_Load_Glyph(f->ft, ell, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f;
         float w = 0.0f;
         keep = 0;
-        while (keep < n && w + shaped[keep].adv <= box_w - ell_adv) w += shaped[keep++].adv;
+        while (keep < n) {
+            uint32_t end = piece_end(shaped, keep, n);
+            float a = piece_advance(shaped, keep, end);
+            if (!(w + a <= box_w - ell_adv)) break;
+            w += a;
+            keep = end;
+        }
         tw = w + ell_adv;
     }
     float ox = box_x;
@@ -602,12 +695,14 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
         : (tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f);
-    emit_range(t, em, f, fb, shaped, 0, keep, ox, base);
-    if (keep < n && ell) {
-        float pen = ox;
-        for (uint32_t i = 0; i < keep; i++) pen += shaped[i].adv;
-        emit_glyph(t, em, f, ell, pen, base, 0.0f);
+    // The ellipsis stands where the reader reaches the end: left of a right-to-left line.
+    bool cut = keep < n && ell;
+    if (cut && rtl) {
+        emit_glyph(t, em, f, ell, ox, base, 0.0f);
+        ox += ell_adv;
     }
+    float pen = emit_visual(t, em, f, fb, shaped, 0, keep, rtl, ox, base);
+    if (cut && !rtl) emit_glyph(t, em, f, ell, pen, base, 0.0f);
 }
 
 // A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
@@ -624,27 +719,29 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
         while (p1 < len && s[p1] != '\n') p1++;
         float pw = 0.0f;
         const Shaped *shaped = NULL;
-        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
+        bool rtl = false;
+        uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped, &rtl) : 0u;
         uint32_t start = 0;
         do {
             if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
             float w = 0.0f;
-            uint32_t i = start, brk = UINT32_MAX;
+            uint32_t i = start, brk = UINT32_MAX, brk_end = UINT32_MAX;
             while (i < n) {
-                float a = shaped[i].adv;
+                uint32_t piece = piece_end(shaped, i, n);
+                float a = piece_advance(shaped, i, piece);
                 bool space = s[p0 + shaped[i].cluster] == ' ';
                 if (w + a > box_w && i > start) {
                     // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
+                    if (space && brk_end != i) { brk = i; brk_end = piece; }
                     break;
                 }
-                if (space) brk = i;
+                if (space) { brk = i; brk_end = piece; }
                 w += a;
-                i++;
+                i = piece;
             }
             uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            emit_range(t, em, f, fb, shaped, start, end, box_x, base);
+            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk_end; }
+            emit_visual(t, em, f, fb, shaped, start, end, rtl, box_x, base);
             lines++;
             base += pitch;
             start = next;

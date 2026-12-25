@@ -1698,6 +1698,237 @@ int main(void) {
     }
 }
 
+test "Linux text_linux draws, wraps, cuts and measures right-to-left and mixed text in UAX #9 order" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+        if !(cf.status is .Code { code: 0 }) || !(lf.status is .Code { code: 0 }) {
+            return
+        }
+        let c_src = r##"#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "pkg/ui/ui_bidi.h"
+#include "pkg/ui/linux/ui_linux.h"
+
+// As in UAX #9's own examples, a capital letter stands for a right-to-left one: A..Z are the
+// Hebrew letters from U+05D0. '~' is the ellipsis, and '|' in an answer starts the next line.
+#define NAMES "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,%()~"
+
+static uint32_t encode(const char *s, uint8_t *out) {
+    uint32_t n = 0u;
+    for (; *s; s++) {
+        if (*s >= 'A' && *s <= 'Z') {
+            uint32_t cp = 0x05D0u + (uint32_t)(*s - 'A');
+            out[n++] = (uint8_t)(0xC0u | (cp >> 6));
+            out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        } else if (*s == '~') {
+            memcpy(out + n, "\xE2\x80\xA6", 3u);
+            n += 3u;
+        } else {
+            out[n++] = (uint8_t)*s;
+        }
+    }
+    return n;
+}
+
+static uint32_t draw(UiText *t, const char *s, float x, float w, float h, GlyphInst *out) {
+    uint8_t bytes[256];
+    uint32_t len = encode(s, bytes);
+    TextRun tr = { 0 };
+    tr.rect = (blood_f32x4){ x, 0.0f, w, h };
+    tr.byte_len = len;
+    tr.size_milli = 16u * 16u;
+    memset(&tr.rgba, 255, sizeof(tr.rgba));
+    ClipRect clips[2];
+    uint32_t cn = 0u;
+    return ui_text_shape(t, &tr, 1u, bytes, len, false, out, 0u, 128u, clips, &cn, 2u, 0u);
+}
+
+// Where each name's glyph sits in the atlas, in each of its 4 subpixel bins.
+static float g_uv[sizeof(NAMES)][4][2];
+
+static bool learn(UiText *t) {
+    GlyphInst g[128];
+    for (uint32_t i = 0u; i < sizeof(NAMES) - 1u; i++) {
+        for (uint32_t bin = 0u; bin < 4u; bin++) {
+            const char one[2] = { NAMES[i], 0 };
+            if (draw(t, one, 0.25f * (float)bin, 100.0f, 20.0f, g) != 1u) return false;
+            g_uv[i][bin][0] = (float)g[0].uv_pos[0];
+            g_uv[i][bin][1] = (float)g[0].uv_pos[1];
+        }
+        // Two letters on one glyph: no face here has them, and both came out as .notdef.
+        if (i > 0u && memcmp(g_uv[i], g_uv[i - 1u], sizeof(g_uv[i])) == 0) return false;
+    }
+    return true;
+}
+
+// What s looks like, read from left to right, line after line. Spaces draw nothing.
+static const char *seen(UiText *t, const char *s, float w, float h) {
+    static char out[256];
+    GlyphInst g[128];
+    uint32_t n = draw(t, s, 0.0f, w, h, g), o = 0u;
+    for (uint32_t k = 0u; k < n; k++) {
+        if (k > 0u && g[k].pos[0] < g[k - 1u].pos[0]) out[o++] = '|';
+        char c = '?';
+        for (uint32_t i = 0u; i < 4u * (sizeof(NAMES) - 1u) && c == '?'; i++) {
+            const float *uv = g_uv[i / 4u][i % 4u];
+            if (uv[0] == (float)g[k].uv_pos[0] && uv[1] == (float)g[k].uv_pos[1]) c = NAMES[i / 4u];
+        }
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return out;
+}
+
+static float width(UiText *t, const char *s) {
+    uint8_t bytes[256];
+    uint32_t len = encode(s, bytes);
+    return ui_text_measure(t, 1.0f, bytes, len, 16.0f, 0u, NULL, 0u);
+}
+
+static int g_bad = 0;
+
+static void expect(const char *what, const char *got, const char *want) {
+    if (strcmp(got, want) == 0) return;
+    fprintf(stderr, "%s: saw \"%s\", want \"%s\"\n", what, got, want);
+    g_bad++;
+}
+
+static void expect_levels(const char *s, bool rtl, const char *want) {
+    uint8_t levels[64];
+    char got[65];
+    uint32_t len = (uint32_t)strlen(s);
+    bool r = ui_bidi_resolve((const uint8_t *)s, len, levels);
+    for (uint32_t i = 0u; i < len; i++) got[i] = (char)('0' + levels[i]);
+    got[len] = 0;
+    expect(s, got, want);
+    if (r != rtl) g_bad++;
+}
+
+int main(void) {
+    // One level a byte. Digits after an Arabic letter, and Arabic digits anywhere, run left to right.
+    expect_levels("\xD7\x90 a", true, "1112");
+    expect_levels("a \xD7\x90 1-2 b", false, "0011122200");
+    expect_levels("\xD8\xA8 1-2", true, "111212");
+    expect_levels("\xD8\xA8 1,2", true, "111222");
+    expect_levels("a \xD9\xA1\xD9\xA2", false, "002222");
+    expect_levels("\xD7\x90\xD6\xB0 %5", true, "1111122");
+    expect_levels("-- 5", false, "0000");
+    const uint8_t cjk[] = "caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80 \xE2\x80\xA6 \xD0\x96";
+    if (ui_bidi_needed(cjk, sizeof(cjk) - 1u)) g_bad++;
+
+    UiText *t = ui_text_create(1.0f);
+    if (!t) return 1;
+    if (!learn(t)) { ui_text_destroy(t); return g_bad ? 2 : 0; }
+
+    static const struct { const char *text, *want; } one_line[] = {
+        { "hello world 42", "helloworld42" },
+        { "ABCD world", "worldDCBA" },
+        { "abc ABCD EFGH def", "abcHGFEDCBAdef" },
+        { "ABCD 123", "123DCBA" },
+        { "abc ABCD 123 def", "abc123DCBAdef" },
+        { "ABC 1,234.5% DEF", "FED1,234.5%CBA" },
+        { "ABC (DEF) ghi", "ghi(FED)CBA" },
+        { "ABC def 12 GHI", "IHGdef12CBA" },
+        { "\xD8\x8F abc", "?abc" }, // U+060F is Arabic script, but neutral.
+    };
+    for (uint32_t pass = 0u; pass < 2u; pass++) { // The second pass comes from the shape cache.
+        for (uint32_t i = 0u; i < sizeof(one_line) / sizeof(one_line[0]); i++) {
+            expect(one_line[i].text, seen(t, one_line[i].text, 600.0f, 20.0f), one_line[i].want);
+        }
+    }
+
+    // A paragraph wraps in reading order, first words on top, and each line is ordered by itself.
+    float two = fmaxf(width(t, "ABCD EFGH"), fmaxf(width(t, "IJKL MNOP"), width(t, "MNOP world"))) + 2.0f;
+    expect("wrapped", seen(t, "ABCD EFGH IJKL MNOP QRST", two, 200.0f), "HGFEDCBA|PONMLKJI|TSRQ");
+    expect("wrapped, mixed", seen(t, "ABCD EFGH MNOP world QRST", two, 200.0f), "HGFEDCBA|worldPONM|TSRQ");
+    expect("wrapped, two paragraphs", seen(t, "abcd ABCD\nABCD abcd", two + 20.0f, 200.0f), "abcdDCBA|abcdDCBA");
+    float lat = fmaxf(width(t, "abcd efgh"), width(t, "ijkl mnop")) + 1.0f;
+    expect("wrapped, Latin", seen(t, "abcd efgh ijkl mnop qrst", lat, 200.0f), "abcdefgh|ijklmnop|qrst");
+
+    // A line too wide for its box keeps its start, and the ellipsis stands at its logical end.
+    float cut = width(t, "ABCDEFGH~") + 0.5f;
+    expect("cut", seen(t, "ABCDEFGHIJKLMNOPQRST", cut, 20.0f), "~HGFEDCBA");
+    cut = width(t, "ab ABCDEFGH~") + 0.5f;
+    expect("cut, Latin first", seen(t, "ab ABCDEFGHWWWWWWWW", cut, 20.0f), "abHGFEDCBA~");
+    cut = width(t, "abcdefgh~") + 0.5f;
+    expect("cut, Latin", seen(t, "abcdefghwwwwwwww", cut, 20.0f), "abcdefgh~");
+
+    // A mixed line measures as the sum of its runs, and Arabic joins after Latin.
+    static const char arabic[] = "abc \xD8\xB3\xD9\x84\xD8\xA7\xD9\x85";
+    float whole = width(t, arabic), parts = width(t, "abc ") + width(t, arabic + 4);
+    if (!(fabsf(whole - parts) < 0.01f)) {
+        fprintf(stderr, "mixed width %f, its runs %f\n", (double)whole, (double)parts);
+        g_bad++;
+    }
+    ui_text_destroy(t);
+    return g_bad ? 2 : 0;
+}
+"##
+        let td = std.r#test.TempDir.with_prefix("ui_linux_bidi")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("bidi.c")?
+        let bpath = td.join("bidi.bin")?
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-DUI_LINUX_HAS_WGPU=0", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
+        for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
+        argv.push("pkg/ui/linux/text_linux.c")
+        argv.push("pkg/ui/linux/wgpu_linux.c")
+        argv.push(cpath)
+        for f in std.text.split_whitespace(lf.stdout) { argv.push(f.clone()) }
+        argv.push("-lm")
+        argv.push("-o")
+        argv.push(bpath.clone())
+        let built = run(argv)?
+        assert built.stderr == ""
+        assert built.status is .Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.stderr == ""
+        assert ran.status is .Code { code: 0 }
+    }
+}
+
+test "ui_bidi.h gives every scalar the class ui.tokens.bidi_class gives it" {
+    // Each row starts a range of one class, which lasts until the next row.
+    let c_src: str = "#include \"pkg/ui/ui_bidi.h\"\nstatic const uint32_t rows[][2] = {\n"
+    let last: u8 = 255u8
+    for cp in 0u32..0x110000u32 {
+        let cls = ui.tokens.bidi_class(cp)
+        if cls != last {
+            c_src.push("{ ")
+            c_src.push("${cp}u, ${cls}u")
+            c_src.push(" },\n")
+            last = cls
+        }
+    }
+    c_src.push(r##"};
+int main(void) {
+    uint32_t n = (uint32_t)(sizeof(rows) / sizeof(rows[0]));
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t end = i + 1u < n ? rows[i + 1u][0] : 0x110000u;
+        for (uint32_t cp = rows[i][0]; cp < end; cp++) {
+            if (ui_bidi_class(cp) != rows[i][1]) return 1;
+        }
+    }
+    return 0;
+}
+"##)
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_bidi_classes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("classes.c")?
+        let bpath = td.join(bin_name("classes"))?
+        std.sys.write_text(cpath, c_src)?
+        let built = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", cpath, "-o", bpath.clone()])?
+        assert built.status is .Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is .Code { code: 0 }
+    }
+}
+
 test "Linux host wake pipe drains before clearing, drops write-only IME fields, and matches exact text_linux quarter-pixel sizing" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
