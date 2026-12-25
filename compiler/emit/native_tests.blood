@@ -726,6 +726,48 @@ test "native_opt_flags prepends -O3 for Release, -O0 for Dev/Test, and lets mani
     assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Dev, ["-O2"]), ["-O2"])
 }
 
+test "native_plan_flags undefines _FORTIFY_SOURCE for Linux compiles whose last -O flag is -O0" {
+    let lin = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: [] }
+    assert nn_eq(native_plan_flags(.Dev, lin, ["-Werror"]), ["-O0", "-Werror", NATIVE_NO_FORTIFY_FLAG])
+    assert nn_eq(native_plan_flags(.Test, lin, []), ["-O0", NATIVE_NO_FORTIFY_FLAG])
+    assert nn_eq(native_plan_flags(.Release, lin, ["-O0"]), ["-O0", NATIVE_NO_FORTIFY_FLAG])
+    assert nn_eq(native_plan_flags(.Dev, lin, ["-O2", "-O0"]), ["-O2", "-O0", NATIVE_NO_FORTIFY_FLAG])
+    assert nn_eq(native_plan_flags(.Dev, lin, ["-U_FORTIFY_SOURCE"]), ["-O0", "-U_FORTIFY_SOURCE", NATIVE_NO_FORTIFY_FLAG])
+
+    // Optimized compiles keep the wrapper's hardening.
+    assert nn_eq(native_plan_flags(.Release, lin, ["-Werror"]), ["-O3", "-Werror"])
+    assert nn_eq(native_plan_flags(.Dev, lin, ["-O2"]), ["-O2"])
+    assert nn_eq(native_plan_flags(.Dev, lin, ["-O0", "-O1"]), ["-O0", "-O1"])
+    // A package that asks for fortification keeps it, and other targets have no glibc.
+    assert nn_eq(native_plan_flags(.Dev, lin, ["-D_FORTIFY_SOURCE=2"]), ["-O0", "-D_FORTIFY_SOURCE=2"])
+    assert nn_eq(native_plan_flags(.Dev, nn_cc(), []), ["-O0"])
+}
+
+test "a Dev compile under -Werror survives a wrapper that appends -D_FORTIFY_SOURCE and keeps the package's own #warning" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        // The check glibc's features.h makes.
+        nn_write("$dir/fortify.c", "#if _FORTIFY_SOURCE > 0 && !defined __OPTIMIZE__\n#warning _FORTIFY_SOURCE requires compiling with optimization (-O)\n#endif\nint ok;\n")?
+        nn_write("$dir/warns.c", "#warning the package's own\nint ok;\n")?
+        let lin = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: [] }
+        let cc_path = blood.drive_core.cc_program()
+        for (src, flags, want) in [
+            ("fortify.c", native_plan_flags(.Dev, lin, ["-Werror"]), ""),
+            ("fortify.c", native_plan_flags(.Dev, lin, ["-Werror", "-O2"]), ""),
+            ("fortify.c", ["-O0", "-Werror"], "_FORTIFY_SOURCE requires"),
+            ("warns.c", native_plan_flags(.Dev, lin, ["-Werror"]), "the package's own"),
+        ] {
+            let argv: Vec<str> = [cc_path.clone(), "-c", "-o", "$dir/out.o"]
+            for flag in flags { argv.push(flag.clone()) }
+            for flag in ["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3", "$dir/$src"] { argv.push(flag.clone()) }
+            let ran: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.argv_command(argv))? }
+            assert (ran.status is std.sys.Exit.Code { code: 0 }) == (want == "")
+            assert ran.stderr.contains(want)
+        }
+    }
+}
+
 test "Release differs from Dev/Test, which share native plans, object keys, and link digests" {
     provide { std.os.Libc } {
         let src: Vec<u8> = std.bytes.of_str("int b2_opt(void) { return 7; }\n")
@@ -984,7 +1026,7 @@ test "prove_native_inputs invalidates when ELF .deplibs archive bytes change" {
         blood.drive_core.disk_replace(mut disk, "src/w.c", src.clone())?
         let empty_hdr = native_header_digest(mut disk, [])?
         let parsed_lin = cc_identity_target(cc_lin)
-        let obj_key = native_obj_key(cc_identity_for_target(cc_lin, parsed_lin), cc_target_flag_for_identity(cc_lin, parsed_lin), ["-O0"], src.view_of(), empty_hdr)
+        let obj_key = native_obj_key(cc_identity_for_target(cc_lin, parsed_lin), cc_target_flag_for_identity(cc_lin, parsed_lin), native_plan_flags(.Test, cc_lin, []), src.view_of(), empty_hdr)
         blood.drive_core.disk_replace(mut disk, native_obj_path("/objs", obj_key), nn_elf64_deplibs_obj(["foo"]))?
         blood.drive_core.disk_replace(mut disk, "/lib/libfoo.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "foo-v1"))?
         let spec_b = NativeLinkSpec {

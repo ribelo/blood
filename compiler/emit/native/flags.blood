@@ -14,23 +14,39 @@ priv fn native_flags_has_option(flags: Vec<str>, needle: str) -> bool {
     false
 }
 
-/// Whether `flags` already specifies an optimization level (`-O`, `-O0`, `-O2`, `-O3`, `-Os`, …)
-/// in option position.
-priv fn native_has_opt_flag(flags: Vec<str>) -> bool {
+/// The optimization level `flags` compiles at: the last `-O...` flag (`-O`, `-O0`, `-O2`, `-Os`, …)
+/// in option position, or `None` when `flags` names none.
+priv fn native_opt_flag(flags: Vec<str>) -> Option<str> {
+    let last: Option<str> = .None
     let i: u64 = 0u64
     while i < flags.len() {
         let f = flags[i]
-        if f.starts_with("-O") { return true }
+        if f.starts_with("-O") { last = .Some(f.clone()) }
         i += if np_flag_takes_next_arg(f) && i + 1u64 < flags.len() { 2u64 } else { 1u64 }
     }
-    false
+    last
+}
+
+/// Undefines `_FORTIFY_SOURCE` after every `-D` on the command line: Clang hands `-Wp,` arguments to
+/// the preprocessor last, so this also wins over a `-D` a compiler wrapper appends to the argv.
+priv const NATIVE_NO_FORTIFY_FLAG: str = "-Wp,-U_FORTIFY_SOURCE"
+
+/// Whether a C compile for `cc` with `flags` needs `NATIVE_NO_FORTIFY_FLAG`: a Linux compile at
+/// `-O0`, where fortification does nothing and glibc's `features.h` warns about it (an error under
+/// `-Werror`). Nixpkgs' `clang` wrapper appends `-D_FORTIFY_SOURCE` to every compile. A package that
+/// defines `_FORTIFY_SOURCE` itself keeps it, and that warning.
+priv fn native_needs_no_fortify(cc: CcIdentity, flags: Vec<str>) -> bool {
+    if !(native_opt_flag(flags) is .Some(opt) && opt == "-O0") { return false }
+    if !(cc_target_resolved(cc.target) is .Some(pt) && pt.is_linux()) { return false }
+    for f in flags { if f.starts_with("-D_FORTIFY_SOURCE") { return false } }
+    true
 }
 
 /// Effective package `c_flags` for `purpose`: prepends `-O3` for `Release` and `-O0` for
 /// `Dev`/`Test` unless `c_flags` already names an explicit `-O...` flag, so a manifest's
 /// `-O0` or `-O2` always wins.
 priv fn native_opt_flags(purpose: blood.drive_core.EmitPurpose, c_flags: Vec<str>) -> Vec<str> {
-    if native_has_opt_flag(c_flags) { return c_flags.clone() }
+    if native_opt_flag(c_flags) is .Some(_) { return c_flags.clone() }
     let opt = match purpose {
         blood.drive_core.EmitPurpose.Release => "-O3"
         blood.drive_core.EmitPurpose.Dev => "-O0"
@@ -226,7 +242,8 @@ priv fn native_last_flag_arg(flags: Vec<str>, sep_flag: str, joined_prefix: str,
     Option.None
 }
 
-/// Effective `c_flags` for `purpose` and `cc`: `native_opt_flags` plus any `-march=` / `-mcpu=`
+/// Effective `c_flags` for `purpose` and `cc`: `native_opt_flags`, plus `NATIVE_NO_FORTIFY_FLAG` where
+/// `native_needs_no_fortify` asks for it, plus any `-march=` / `-mcpu=`
 /// flag carried in `cc.flags` when `c_flags` names none, plus `COFF_NATIVE_FORWARD_FLAGS`
 /// (Windows CRT, compilation-dir, and deterministic COFF timestamp flags) from `cc.flags`. On a
 /// WebAssembly target, default
@@ -267,6 +284,7 @@ priv fn native_plan_flags_with(purpose: blood.drive_core.EmitPurpose, cc: CcIden
     } else {
         native_opt_flags(purpose, c_flags)
     }
+    if native_needs_no_fortify(cc, planned) { planned.push(NATIVE_NO_FORTIFY_FLAG.clone()) }
     let out: Vec<str> = match search {
         NativeSearchPaths.Absolute => native_normalize_search_flags(planned),
         NativeSearchPaths.Keep => planned,
