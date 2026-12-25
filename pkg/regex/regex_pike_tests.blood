@@ -179,6 +179,68 @@ test "pike: optional unmatched, nested, failed branch, repeated last-win, and le
     }
 }
 
+/// `captures` of `text` as `lo..hi` per group with `-` for an unset one, or `none`.
+priv fn pike_spans(m: Matcher, text: str) -> str {
+    let c = m.captures(text) ?? return "none"
+    let out = ""
+    for i in 0..c.len() {
+        if i > 0 { out.push(" ") }
+        match c.get(i) {
+            .Some(s) => out.push("${s.lo}..${s.hi}"),
+            .None => out.push("-"),
+        }
+    }
+    out
+}
+
+test "pike: a nullable repeat body keeps leftmost-first spans and captures" {
+    // Expected values are RE2's (and Rust regex's) for the same pattern and text.
+    let cases: Vec<(str, str, str)> = [
+        // A lower-priority thread that meets the loop at the same byte carries no captures out.
+        ("(?:b*a?|(a*))+", "b", "0..1 -"),
+        ("(?:(a*)|b)*", "abb", "0..3 0..1"),
+        ("(?:(?:a)*b??|.b)*", "abbb", "0..4"),
+        // An empty first pass still sets the group, at the priority of its own branch.
+        ("(a*)*", "", "0..0 0..0"),
+        ("(a*)*", "b", "0..0 0..0"),
+        ("(a*)*", "aa", "0..2 0..2"),
+        ("(a*)+", "b", "0..0 0..0"),
+        ("(a*)+", "aa", "0..2 0..2"),
+        ("(a*){2,}", "aa", "0..2 2..2"),
+        ("(|a)*", "aa", "0..0 0..0"),
+        ("(|a)+", "aa", "0..0 0..0"),
+        ("(a|)*", "aa", "0..2 1..2"),
+        ("(?:(a*)|b)*", "b", "0..0 0..0"),
+        ("((a*)*)*", "aa", "0..2 0..2 0..2"),
+        // Lazy loops and lazy bodies.
+        ("(a*)*?", "aa", "0..0 -"),
+        ("(a*?)*", "aa", "0..0 0..0"),
+        ("(a|b*?)*?c", "abc", "0..3 1..2"),
+        ("(?:(a*?)|b)*?c", "abc", "0..3 0..1"),
+        ("(a??)+?b", "aab", "0..3 1..2"),
+        ("(a*)*b", "aab", "0..3 0..2"),
+        // Zero-width assertions as the empty pass.
+        ("(\\b|a)*", "aa", "0..0 0..0"),
+        ("(?:(^)|a)*b", "aab", "0..3 -"),
+        ("(a|$)*", "aa", "0..2 1..2"),
+        // A body that must consume loops as before.
+        ("(a|b)*", "", "0..0 -"),
+        ("(a|b)*", "ab", "0..2 1..2"),
+    ]
+    for (pattern, text, want) in cases {
+        let got = pike_spans(Matcher.compile(pattern, CompileOptions {})?, text)
+        std.test.assert_msg(got == want, "$pattern on $text: got $got, want $want")
+        // A trailing raw byte lowers the same repeat to the byte-stepping program.
+        let raw = Matcher.compile("(?:$pattern)(?-u:\\xff)?", budget: .Runtime)?
+        assert raw.prog.raw_bytes
+        let raw_got = pike_spans(raw, text)
+        std.test.assert_msg(raw_got == want, "raw $pattern on $text: got $raw_got, want $want")
+    }
+
+    let lazy: Matcher = Matcher.compile("(?:(?:a)*b??|.b)*", CompileOptions {})?
+    assert find(lazy, "abbb") is .Some(Span { lo: 0, hi: 4 })
+}
+
 test "pike: lazy quantifiers, (?U) swap-greed, whole-string matches, and UTF-8 empty advance" {
     let m_star: Matcher = Matcher.compile("a*?", CompileOptions {})?
     assert !m_star.has_flat_dfa()

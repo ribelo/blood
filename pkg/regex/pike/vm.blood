@@ -75,7 +75,7 @@ priv fn pike_bump_gen(mut seen: buf<u32>, mut gen: u32) -> u32 {
 
 /// A seed is the only writer of group zero's start. Earlier starts have already
 /// completed their closure at this byte; if one reached the entry instruction,
-/// a fresh start cannot win at it. Re-entry *inside* a closure still uses Loop.exit.
+/// a fresh start cannot win at it.
 @inline
 priv fn pike_seed(mut w: PikeWork, entry: u32, at: u64, nslots: u64) -> bool {
     if w.seen.get(entry.to_u64()) == w.gen { return false }
@@ -127,10 +127,9 @@ priv fn pike_add_thread(
             continue
         }
         let pcu: u64 = pc.to_u64()
-        if w.seen.get(pcu) == gen {
-            if ops[pcu] is PikeOp.Loop { exit } { w.stack_pc.push(exit) }
-            continue
-        }
+        // An earlier thread reached `pc` at this byte with a higher priority and already took every
+        // way out of it, so this one cannot win.
+        if w.seen.get(pcu) == gen { continue }
         w.seen.set(pcu, gen)
         match ops[pcu] {
             PikeOp.Match => {
@@ -152,10 +151,6 @@ priv fn pike_add_thread(
                 }
             },
             PikeOp.Fork { first, second } => {
-                w.stack_pc.push(second)
-                w.stack_pc.push(first)
-            },
-            PikeOp.Loop { first, second, .. } => {
                 w.stack_pc.push(second)
                 w.stack_pc.push(first)
             },
@@ -311,10 +306,9 @@ priv fn pike_add_thread_raw(
             continue
         }
         let pcu: u64 = pc.to_u64()
-        if w.seen.get(pcu) == gen {
-            if ops[pcu] is PikeOp.Loop { exit } { w.stack_pc.push(exit) }
-            continue
-        }
+        // An earlier thread reached `pc` at this byte with a higher priority and already took every
+        // way out of it, so this one cannot win.
+        if w.seen.get(pcu) == gen { continue }
         w.seen.set(pcu, gen)
         match ops[pcu] {
             PikeOp.Match => {
@@ -342,10 +336,6 @@ priv fn pike_add_thread_raw(
                 }
             },
             PikeOp.Fork { first, second } => {
-                w.stack_pc.push(second)
-                w.stack_pc.push(first)
-            },
-            PikeOp.Loop { first, second, .. } => {
                 w.stack_pc.push(second)
                 w.stack_pc.push(first)
             },
@@ -545,7 +535,7 @@ priv fn pike_onepass_probe(ops: [PikeOp], eof: u64, d: [u8], pc: u32, at: u64, p
             PikeOp.Match => return 2u8,
             PikeOp.Sym { mask, .. } => return if at < d.len && next_cls < eof && ((mask >> next_cls) & 1u64) != 0u64 { 1u8 } else { 0u8 },
             PikeOp.Save { to, .. } => { cur = to; dd = dd + 1u64 },
-            PikeOp.Fork { first, second } | PikeOp.Loop { first, second, .. } => {
+            PikeOp.Fork { first, second } => {
                 let r1: u8 = pike_onepass_probe(ops, eof, d, first, at, prev_cls, next_cls, dd + 1u64)
                 if r1 == 3u8 { return 3u8 }
                 return r1 | pike_onepass_probe(ops, eof, d, second, at, prev_cls, next_cls, dd + 1u64)
@@ -592,10 +582,10 @@ priv fn pike_try_onepass_slots(prog: PikeProg, alpha: Alphabet, d: [u8], lo: u64
                 pc = to; eps = eps + 1u64; if eps > 64u64 { return false }
             },
             PikeOp.Match => { if nslots >= 2u64 { slots[1] = at }; return true },
-            PikeOp.Fork { first, second } | PikeOp.Loop { first, second, .. } => {
+            PikeOp.Fork { first, second } => {
                 // Fast tight loop for greedy single-class self-loops (`[0-9]+`, `\w+`, etc.) whose exit
                 // is either direct `Match` (after optional `Save`s) or a disjoint `Sym` class.
-                if op is PikeOp.Loop { .. } && ops[first.to_u64()] is PikeOp.Sym { mask: lm, to: lto } && lto == pc {
+                if ops[first.to_u64()] is PikeOp.Sym { mask: lm, to: lto } && lto == pc {
                     let ex: u32 = second
                     let ex_ok: bool = false
                     let ex_steps: u64 = 0u64
@@ -690,19 +680,17 @@ priv fn pike_sole_line(ops: [PikeOp], start: u32, accel_pc: u32, nl_bit: u64) ->
     if start.to_u64() < ops.len && start != accel_pc { vis[start.to_u64() & 255u64] = true; stk[0] = start; sp = 1u64 }
     while sp > 0u64 {
         sp -= 1u64; let pc: u64 = stk[sp & 255u64].to_u64()
-        let t0: u32 = accel_pc; let t1: u32 = accel_pc; let t2: u32 = accel_pc
+        let t0: u32 = accel_pc; let t1: u32 = accel_pc
         match ops[pc] {
             PikeOp.Match => return false,
             PikeOp.Sym { to, .. } | PikeOp.Ahead { to, .. } | PikeOp.WordBound { to, .. }
             | PikeOp.PrevNotWord { to, .. } | PikeOp.NextNotWord { to, .. }
             | PikeOp.Save { to, .. } | PikeOp.Assert { to, .. } => { t0 = to },
             PikeOp.Fork { first, second } => { t0 = first; t1 = second },
-            PikeOp.Loop { first, second, exit } => { t0 = first; t1 = second; t2 = exit },
             _ => return false,
         }
         if t0 != accel_pc && t0.to_u64() < ops.len && !vis[t0.to_u64() & 255u64] { vis[t0.to_u64() & 255u64] = true; stk[sp & 255u64] = t0; sp += 1u64 }
         if t1 != accel_pc && t1.to_u64() < ops.len && !vis[t1.to_u64() & 255u64] { vis[t1.to_u64() & 255u64] = true; stk[sp & 255u64] = t1; sp += 1u64 }
-        if t2 != accel_pc && t2.to_u64() < ops.len && !vis[t2.to_u64() & 255u64] { vis[t2.to_u64() & 255u64] = true; stk[sp & 255u64] = t2; sp += 1u64 }
     }
     true
 }
@@ -722,7 +710,7 @@ priv fn pike_init_accel(mut prog: PikeProg, alpha: Alphabet) {
     let wide_cls: u64 = if alpha.cells.len() == 1u64 { alpha.cells.get(0).to_u64() } else { 255u64 }
     for i in 0..ops.len {
         let pc0: u32 = i.to_u32()
-        let PikeOp.Loop { first, second, .. } = ops[i] else { continue }
+        let PikeOp.Fork { first, second } = ops[i] else { continue }
         if ops[first.to_u64()] is PikeOp.Sym { mask, to } && to == pc0 {
             if mask == all_no_nl && solo_nl && ops[second.to_u64()] is PikeOp.Assert { kind: .EndLine { crlf: false }, to: t2 } && ops[t2.to_u64()] is PikeOp.Match {
                 prog.accel_pc = pc0; prog.accel_kind = 1u8; return

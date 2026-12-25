@@ -194,6 +194,16 @@ priv fn pike_lower_raw_sym(mut b: PikeBuild, s: Set, to: u32) -> u32 {
     pike_chain_alts(mut b, arms, to)
 }
 
+/// Entry of an unbounded `x*` whose finished loop split is `head`. A nullable `x` enters through a
+/// split of its own, so `x*` runs as `(x+)?`: the first pass may end empty and then reaches
+/// `head` for the first time, taking the exit at its own priority and with its own captures. Entered
+/// at `head`, that pass would find it already seen and be dropped.
+priv fn pike_star_entry(mut b: PikeBuild, parts: buf<Part>, sets: buf<Set>, body: u64, head: u32) -> u32 {
+    if b.over || pf_bounds(parts, sets, body, 0).min > 0 { return head }
+    let split = b.ops.get(head.to_u64())
+    pike_add(mut b, split)
+}
+
 priv fn pike_lower_raw(
     mut b: PikeBuild, parts: buf<Part>, sets: buf<Set>, id: u64, to: u32,
 ) -> u32 {
@@ -263,18 +273,18 @@ priv fn pike_lower_raw(
                 }
             }
             if max == std.u64.MAX {
-                let head: u32 = pike_add(mut b, PikeOp.Loop { first: exit, second: exit, exit })
+                let head: u32 = pike_add(mut b, PikeOp.Fork { first: exit, second: exit })
                 let inner: u32 = pike_lower_raw(mut b, parts, sets, body, head)
                 if !b.over && head.to_u64() < b.ops.len() {
                     let op: PikeOp = if lazy {
-                        PikeOp.Loop { first: exit, second: inner, exit }
+                        PikeOp.Fork { first: exit, second: inner }
                     } else {
-                        PikeOp.Loop { first: inner, second: exit, exit }
+                        PikeOp.Fork { first: inner, second: exit }
                     }
                     b.ops.set(head.to_u64(), op)
                 }
                 // Share the last required copy with the loop, as in pike_lower.
-                let q = if min == 0 { head } else { inner }
+                let q = if min == 0 { pike_star_entry(mut b, parts, sets, body, head) } else { inner }
                 for _k in 1..min { q = pike_lower_raw(mut b, parts, sets, body, q) }
                 q
             } else {
@@ -447,20 +457,20 @@ priv fn pike_lower(
                 to
             }
             if max == std.u64.MAX {
-                let head: u32 = pike_add(mut b, PikeOp.Loop { first: exit, second: exit, exit })
+                let head: u32 = pike_add(mut b, PikeOp.Fork { first: exit, second: exit })
                 let inner: u32 = pike_lower(mut b, parts, sets, body, masks, all, head)
                 if !b.over && head.to_u64() < b.ops.len() {
                     let op: PikeOp = if lazy {
-                        PikeOp.Loop { first: exit, second: inner, exit }
+                        PikeOp.Fork { first: exit, second: inner }
                     } else {
-                        PikeOp.Loop { first: inner, second: exit, exit }
+                        PikeOp.Fork { first: inner, second: exit }
                     }
                     b.ops.set(head.to_u64(), op)
                 }
                 // The last required copy IS the loop body. A separate copy would let a
                 // nullable body run fresh Save instructions at the same byte and overwrite
                 // the last consuming capture: (a*)+ on "aa" must capture "aa".
-                let q = if min == 0 { head } else { inner }
+                let q = if min == 0 { pike_star_entry(mut b, parts, sets, body, head) } else { inner }
                 for _k in 1..min { q = pike_lower(mut b, parts, sets, body, masks, all, q) }
                 q
             } else {
