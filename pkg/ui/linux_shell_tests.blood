@@ -1698,6 +1698,76 @@ int main(void) {
     }
 }
 
+test "Linux text_linux breaks paragraphs at CRLF and bare CR and draws no box for a tab" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+        if !(cf.status is .Code { code: 0 }) || !(lf.status is .Code { code: 0 }) {
+            return
+        }
+        let c_src = r##"#include <stdint.h>
+#include <string.h>
+#include "pkg/ui/linux/ui_linux.h"
+
+static uint32_t shape_run(UiText *t, const char *s, float w, float h, GlyphInst *out, uint32_t cap) {
+    TextRun tr = { 0 };
+    tr.rect = (blood_f32x4){ 0.0f, 0.0f, w, h };
+    tr.byte_len = (uint32_t)strlen(s);
+    tr.size_milli = 16u * 16u;
+    tr.rgba[3] = 255u;
+    ClipRect clips[4];
+    uint32_t cn = 0u;
+    return ui_text_shape(t, &tr, 1u, (const uint8_t *)s, tr.byte_len, false, out, 0u, cap, clips, &cn, 4u, 0u);
+}
+
+static bool same_wrapped(UiText *t, const char *a, const char *b) {
+    GlyphInst ga[32], gb[32];
+    memset(ga, 0, sizeof(ga));
+    memset(gb, 0, sizeof(gb));
+    uint32_t na = shape_run(t, a, 400.0f, 400.0f, ga, 32u);
+    uint32_t nb = shape_run(t, b, 400.0f, 400.0f, gb, 32u);
+    return na > 0u && na == nb && memcmp(ga, gb, sizeof(ga)) == 0;
+}
+
+int main(void) {
+    UiText *t = ui_text_create(2.0f);
+    if (!t) return 1;
+    int bad = 0;
+    // CRLF and a bare CR end a paragraph exactly as LF does, and CRLF ends only one.
+    if (!same_wrapped(t, "one\r\ntwo\r\nsix", "one\ntwo\nsix")) bad = 2;
+    else if (!same_wrapped(t, "one\rtwo\rsix", "one\ntwo\nsix")) bad = 3;
+    else if (!same_wrapped(t, "a\r\r\nb\n\rc\r", "a\n\nb\n\nc\n")) bad = 4;
+    GlyphInst out[32];
+    // A tab, and a break in a single line, keep their advance but draw no .notdef box.
+    uint32_t n = bad ? 0u : shape_run(t, "a\tb", 400.0f, 20.0f, out, 32u);
+    if (!bad && (n != 2u || !(out[1].pos[0] > out[0].pos[0] + (float)out[0].size[0]))) bad = 5;
+    if (!bad && shape_run(t, "a\tb", 400.0f, 400.0f, out, 32u) != 2u) bad = 6;
+    if (!bad && shape_run(t, "a\rb\nc", 400.0f, 20.0f, out, 32u) != 3u) bad = 7;
+    ui_text_destroy(t);
+    return bad;
+}
+"##
+        let td = std.r#test.TempDir.with_prefix("ui_linux_line_breaks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("line_breaks.c")?
+        let bpath = td.join("line_breaks.bin")?
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
+        for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
+        argv.push("pkg/ui/linux/text_linux.c")
+        argv.push(cpath)
+        for f in std.text.split_whitespace(lf.stdout) { argv.push(f.clone()) }
+        argv.push("-lm")
+        argv.push("-o")
+        argv.push(bpath.clone())
+        let built = run(argv)?
+        assert built.status is .Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is .Code { code: 0 }
+    }
+}
+
 test "Linux host wake pipe drains before clearing, drops write-only IME fields, and matches exact text_linux quarter-pixel sizing" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?

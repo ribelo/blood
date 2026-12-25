@@ -73,11 +73,13 @@ typedef struct {
 } GlyphEntry;
 
 // One shaped glyph: its id in its face (the fallback face when fb), its advance and offsets in pixels.
+// A blank one advances the pen and draws nothing.
 typedef struct {
     uint32_t gid;
     uint32_t cluster;
     float    adv, dx, dy;
     bool     fb;
+    bool     blank;
 } Shaped;
 
 // One cached shaped run: keyed by (font_key, fb_key, byte_len, bytes[0..byte_len]).
@@ -501,6 +503,10 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
             }
         }
+        // A tab or a line break no face maps is whitespace, not a missing glyph: it keeps the advance
+        // ui_text_measure gives it, without the .notdef box.
+        uint8_t c = s[g.cluster];
+        g.blank = g.gid == 0 && (c == '\t' || c == '\r' || c == '\n');
         t->shaped[i] = g;
         w += g.adv;
     }
@@ -572,7 +578,7 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &shaped[i];
-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
+        if (!g->blank) emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }
 }
@@ -610,7 +616,8 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     }
 }
 
-// A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+// A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces. As in HostText.wrap,
+// \n, \r and \r\n each end a paragraph and take no width.
 static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -621,7 +628,7 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     uint32_t p0 = 0;
     while (p0 <= len) {
         uint32_t p1 = p0;
-        while (p1 < len && s[p1] != '\n') p1++;
+        while (p1 < len && s[p1] != '\n' && s[p1] != '\r') p1++;
         float pw = 0.0f;
         const Shaped *shaped = NULL;
         uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
@@ -650,7 +657,7 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
             start = next;
         } while (start < n);
         if (p1 >= len) break;
-        p0 = p1 + 1;
+        p0 = p1 + (s[p1] == '\r' && p1 + 1 < len && s[p1 + 1] == '\n' ? 2u : 1u);
     }
 }
 
