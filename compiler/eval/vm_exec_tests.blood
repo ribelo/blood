@@ -565,50 +565,50 @@ test "vm: clone mask cache covers leaves, unions, is_cell, cycles, sparse defs, 
     assert bc_ty_clone_mask(mut bc, m, 0u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 1u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 4u32) == BC_CLONE_STR
-    assert bc_ty_clone_mask(mut bc, m, 5u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc, m, 5u32) == BC_CLONE_BUF
     assert bc_ty_clone_mask(mut bc, m, 9u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 10u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 999u32) == BC_CLONE_STR
-    assert !bc_ty_may_contain_u8_buf(mut bc, m, 999u32)
+    assert !bc_ty_may_contain_buf(mut bc, m, 999u32)
     assert bc_reg_clone_mask(mut bc, m, [3u32], 5u32) == BC_CLONE_STR
     assert !bc.ty_masks_ready
 
     // First composite query builds dense + sparse indices and exact reverse-BFS masks.
-    assert bc_ty_clone_mask(mut bc, m, 6u32) == 0u8
+    assert bc_ty_clone_mask(mut bc, m, 6u32) == BC_CLONE_BUF
     assert bc.ty_masks_ready && bc.struct_by_def.len() == 14u64 && bc.struct_by_def_map.len() == 1u64
     assert bc.enum_by_def.len() == 6u64 && bc.enum_by_def_map.len() == 1u64
-    assert bc_ty_clone_mask(mut bc, m, 7u32) == BC_CLONE_STR
-    assert bc_ty_clone_mask(mut bc, m, 8u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc, m, 7u32) == (BC_CLONE_STR | BC_CLONE_BUF)
+    assert bc_ty_clone_mask(mut bc, m, 8u32) == BC_CLONE_BUF
     assert bc_ty_clone_mask(mut bc, m, 11u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 12u32) == 0u8
-    assert bc_ty_clone_mask(mut bc, m, 13u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc, m, 13u32) == BC_CLONE_BUF
     assert bc_ty_clone_mask(mut bc, m, 14u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 15u32) == BC_CLONE_STR
-    assert bc_ty_clone_mask(mut bc, m, 16u32) == (BC_CLONE_STR | BC_CLONE_U8_BUF)
+    assert bc_ty_clone_mask(mut bc, m, 16u32) == (BC_CLONE_STR | BC_CLONE_BUF)
     assert bc_ty_clone_mask(mut bc, m, 17u32) == 0u8
-    assert bc_ty_clone_mask(mut bc, m, 18u32) == (BC_CLONE_STR | BC_CLONE_U8_BUF)
-    assert bc_ty_clone_mask(mut bc, m, 19u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc, m, 18u32) == (BC_CLONE_STR | BC_CLONE_BUF)
+    assert bc_ty_clone_mask(mut bc, m, 19u32) == BC_CLONE_BUF
     assert bc_ty_clone_mask(mut bc, m, 20u32) == BC_CLONE_STR
     assert bc_ty_clone_mask(mut bc, m, 21u32) == BC_CLONE_ALL
     assert bc_ty_clone_mask(mut bc, m, 22u32) == BC_CLONE_ALL
-    assert bc_ty_clone_mask(mut bc, m, 23u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc, m, 23u32) == BC_CLONE_BUF
     assert bc_ty_clone_mask(mut bc, m, 24u32) == BC_CLONE_STR
-    assert bc_ty_clone_mask(mut bc, m, 25u32) == (BC_CLONE_STR | BC_CLONE_U8_BUF)
-    assert bc_ty_clone_mask(mut bc, m, 26u32) == (BC_CLONE_STR | BC_CLONE_U8_BUF)
+    assert bc_ty_clone_mask(mut bc, m, 25u32) == (BC_CLONE_STR | BC_CLONE_BUF)
+    assert bc_ty_clone_mask(mut bc, m, 26u32) == (BC_CLONE_STR | BC_CLONE_BUF)
     assert bc_ty_clone_mask(mut bc, m, 27u32) == 0u8
     assert bc_ty_clone_mask(mut bc, m, 28u32) == 0u8
-    assert bc_ty_clone_mask(mut bc, m, 29u32) == BC_CLONE_STR
+    assert bc_ty_clone_mask(mut bc, m, 29u32) == (BC_CLONE_STR | BC_CLONE_BUF)
     assert bc_ty_clone_mask(mut bc, m, 30u32) == BC_CLONE_CELL
 
-    assert bc_ty_may_contain_u8_buf(mut bc, m, 5u32)
-    assert bc_ty_may_contain_u8_buf(mut bc, m, 19u32)
-    assert bc_ty_may_contain_u8_buf(mut bc, m, 25u32)
-    assert !bc_ty_may_contain_u8_buf(mut bc, m, 17u32)
-    assert !bc_ty_may_contain_u8_buf(mut bc, m, 20u32)
-    assert bc_ty_may_contain_u8_buf(mut bc, m, 21u32)
-    assert bc_ty_may_contain_u8_buf(mut bc, m, 22u32)
-    assert !bc_ty_may_contain_u8_buf(mut bc, m, 27u32)
-    assert !bc_ty_may_contain_u8_buf(mut bc, m, 30u32)
+    assert bc_ty_may_contain_buf(mut bc, m, 5u32)
+    assert bc_ty_may_contain_buf(mut bc, m, 19u32)
+    assert bc_ty_may_contain_buf(mut bc, m, 25u32)
+    assert !bc_ty_may_contain_buf(mut bc, m, 17u32)
+    assert !bc_ty_may_contain_buf(mut bc, m, 20u32)
+    assert bc_ty_may_contain_buf(mut bc, m, 21u32)
+    assert bc_ty_may_contain_buf(mut bc, m, 22u32)
+    assert !bc_ty_may_contain_buf(mut bc, m, 27u32)
+    assert !bc_ty_may_contain_buf(mut bc, m, 30u32)
 
     assert bc_struct_is_union(mut bc, m, 1u32)
     assert !bc_struct_is_union(mut bc, m, 2u32)
@@ -651,8 +651,8 @@ test "vm: clone mask cache covers leaves, unions, is_cell, cycles, sparse defs, 
     m2.structs[0].fields = [compiler.BirField { name: "b", ty: 1u32 }]
     m2.enums[0].variants[0].fields = [compiler.BirField { name: "b", ty: 1u32 }]
     let bc2b = bc_new(m2)
-    assert bc_ty_clone_mask(mut bc2b, m2, 2u32) == BC_CLONE_U8_BUF && !bc_struct_is_union(mut bc2b, m2, 1u32)
-    assert bc_ty_clone_mask(mut bc2b, m2, 3u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc2b, m2, 2u32) == BC_CLONE_BUF && !bc_struct_is_union(mut bc2b, m2, 1u32)
+    assert bc_ty_clone_mask(mut bc2b, m2, 3u32) == BC_CLONE_BUF
 
     m2.structs[0].repr = compiler.BirRepr.Union
     let bc2u = bc_new(m2)
@@ -660,7 +660,7 @@ test "vm: clone mask cache covers leaves, unions, is_cell, cycles, sparse defs, 
 
     m2.structs = []
     let bc2e = bc_new(m2)
-    assert bc_ty_clone_mask(mut bc2e, m2, 2u32) == BC_CLONE_STR && !bc_ty_may_contain_u8_buf(mut bc2e, m2, 2u32)
+    assert bc_ty_clone_mask(mut bc2e, m2, 2u32) == BC_CLONE_STR && !bc_ty_may_contain_buf(mut bc2e, m2, 2u32)
 
     // Deep chains past the former depth-32 cutoff stay exact under reverse-BFS.
     let md = interp_module([])
@@ -691,7 +691,7 @@ test "vm: clone mask cache covers leaves, unions, is_cell, cycles, sparse defs, 
     let bcd = bc_new(md)
     assert bc_ty_clone_mask(mut bcd, md, cur_u) == 0u8
     assert bc_ty_clone_mask(mut bcd, md, cur_s) == BC_CLONE_STR
-    assert bc_ty_clone_mask(mut bcd, md, cur_b) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bcd, md, cur_b) == BC_CLONE_BUF
 
     // Empty type table marks ready without allocating and stays fail-closed for missing enums.
     let me = interp_module([])
@@ -891,7 +891,7 @@ test "vm: bc_inst bails BufGet and non-move BufPush to BC_SLOW for BC_CLONE_CELL
     let m = vm_clone_cell_lower_module()
     let bc = bc_new(m)
     assert bc_ty_clone_mask(mut bc, m, 4u32) == BC_CLONE_CELL
-    assert bc_ty_clone_mask(mut bc, m, 6u32) == BC_CLONE_U8_BUF
+    assert bc_ty_clone_mask(mut bc, m, 6u32) == BC_CLONE_BUF
     assert bc_ty_clone_mask(mut bc, m, 7u32) == BC_CLONE_STR
     // BufGet: a recursive-enum (or buf<u8>) destination stays BC_SLOW; scalar and str still lower.
     assert vm_bc_bufget(mut bc, m, 5u32, 4u32) == BC_SLOW
@@ -1038,7 +1038,9 @@ test "vm: Vec<List> BufGet, BufPush and BufSet clone cells match trace under tig
         for scenario in [0u8, 1u8, 2u8] {
             if scenario == 0u8 && mode == 1u8 { continue }
             let movable = mode == 1u8
-            let needed: u64 = if movable { 1u64 } else { 2u64 }
+            // One native alloc per `ConstructRec`, the outer `Vec`, and the clone of a live element.
+            let built: u64 = if scenario == 2u8 { 2u64 } else { 1u64 }
+            let needed: u64 = built + if movable { 1u64 } else { 2u64 }
             let x_value: u64 = if scenario == 2u8 { 7u64 } else { 1u64 }
             for limit in [needed - 1u64, needed] {
                 let m = vm_cell_probe_module(scenario, movable, limit)
@@ -1278,42 +1280,42 @@ priv fn vm_clone_args_fn(reg_tys: Vec<u32>, counted: bool, movable: bool) -> com
     f.function
 }
 
-test "vm: bc_args_need_u8_clone scans Tape duplicates in linear time across sizes" {
+test "vm: bc_args_need_clone scans Tape duplicates in linear time across sizes" {
     let m = tape_ops_module()
     let bc = bc_new(m)
     let tape_ty = 3u32
     for n in [0u64, 1u64, 8u64, 9u64, 512u64] {
         let fn_ = vm_clone_args_fn([tape_ty for _ in 0..n], false, false)
         let distinct: Vec<u32> = [i.to_u32() for i in 0..n]
-        assert !bc_args_need_u8_clone(mut bc, m, fn_, 0u64, 0u64, distinct)
+        assert !bc_args_need_clone(mut bc, m, fn_, 0u64, 0u64, distinct)
     }
     let fn8 = vm_clone_args_fn([tape_ty for _ in 0..8], false, false)
-    assert bc_args_need_u8_clone(mut bc, m, fn8, 0u64, 0u64, [0u32, 0, 2, 3, 4, 5, 6, 7])
+    assert bc_args_need_clone(mut bc, m, fn8, 0u64, 0u64, [0u32, 0, 2, 3, 4, 5, 6, 7])
     let fn9 = vm_clone_args_fn([tape_ty for _ in 0..9], false, false)
-    assert bc_args_need_u8_clone(mut bc, m, fn9, 0u64, 0u64, [0u32, 0, 2, 3, 4, 5, 6, 7, 8])
-    assert bc_args_need_u8_clone(mut bc, m, fn9, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 0])
+    assert bc_args_need_clone(mut bc, m, fn9, 0u64, 0u64, [0u32, 0, 2, 3, 4, 5, 6, 7, 8])
+    assert bc_args_need_clone(mut bc, m, fn9, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 0])
     let fn512 = vm_clone_args_fn([tape_ty for _ in 0..512], false, false)
     let dup512: Vec<u32> = [i.to_u32() for i in 0..512]
     dup512[511] = 0u32
-    assert bc_args_need_u8_clone(mut bc, m, fn512, 0u64, 0u64, dup512)
+    assert bc_args_need_clone(mut bc, m, fn512, 0u64, 0u64, dup512)
 }
 
-test "vm: bc_args_need_u8_clone checks counted non-tape duplicates only when counted" {
+test "vm: bc_args_need_clone checks counted non-tape duplicates only when counted" {
     let m = vm_clone_cell_lower_module()
     let bc = bc_new(m)
     let u8_buf_ty = 6u32
     let cell_ty = 4u32
     let uncounted_u8 = vm_clone_args_fn([u8_buf_ty for _ in 0..9], false, false)
-    assert !bc_args_need_u8_clone(mut bc, m, uncounted_u8, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 0])
+    assert !bc_args_need_clone(mut bc, m, uncounted_u8, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 0])
     let uncounted_cell = vm_clone_args_fn([cell_ty for _ in 0..9], false, false)
-    assert !bc_args_need_u8_clone(mut bc, m, uncounted_cell, 0u64, 0u64, [0u32, 0, 1, 2, 3, 4, 5, 6, 7])
+    assert !bc_args_need_clone(mut bc, m, uncounted_cell, 0u64, 0u64, [0u32, 0, 1, 2, 3, 4, 5, 6, 7])
     let counted_u8 = vm_clone_args_fn([u8_buf_ty for _ in 0..9], true, true)
-    assert !bc_args_need_u8_clone(mut bc, m, counted_u8, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 8])
-    assert bc_args_need_u8_clone(mut bc, m, counted_u8, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 0])
+    assert !bc_args_need_clone(mut bc, m, counted_u8, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 8])
+    assert bc_args_need_clone(mut bc, m, counted_u8, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 0])
     let counted_cell = vm_clone_args_fn([cell_ty for _ in 0..9], true, true)
-    assert bc_args_need_u8_clone(mut bc, m, counted_cell, 0u64, 0u64, [0u32, 0, 1, 2, 3, 4, 5, 6, 7])
+    assert bc_args_need_clone(mut bc, m, counted_cell, 0u64, 0u64, [0u32, 0, 1, 2, 3, 4, 5, 6, 7])
     let non_movable = vm_clone_args_fn([u8_buf_ty for _ in 0..9], true, false)
-    assert bc_args_need_u8_clone(mut bc, m, non_movable, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 8])
+    assert bc_args_need_clone(mut bc, m, non_movable, 0u64, 0u64, [0u32, 1, 2, 3, 4, 5, 6, 7, 8])
 }
 
 /// One-instruction counted fixture whose single_use_dead list is exactly `dead_regs`.
@@ -1327,22 +1329,22 @@ priv fn vm_clone_args_dead_fn(reg_tys: Vec<u32>, dead_regs: Vec<u32>) -> compile
     f.function
 }
 
-test "vm: bc_args_need_u8_clone shares one dead set across wide counted args" {
+test "vm: bc_args_need_clone shares one dead set across wide counted args" {
     let m = vm_clone_cell_lower_module()
     let bc = bc_new(m)
     let u8_buf_ty = 6u32
     for n in [16u64, 256u64] {
         let all: Vec<u32> = [i.to_u32() for i in 0..n]
         let fn_ = vm_clone_args_dead_fn([u8_buf_ty for _ in 0..n], all.clone())
-        assert !bc_args_need_u8_clone(mut bc, m, fn_, 0u64, 0u64, all.clone())
+        assert !bc_args_need_clone(mut bc, m, fn_, 0u64, 0u64, all.clone())
         let missing: Vec<u32> = [i.to_u32() for i in 0..(n - 1u64)]
         let fn_missing = vm_clone_args_dead_fn([u8_buf_ty for _ in 0..n], missing)
-        assert bc_args_need_u8_clone(mut bc, m, fn_missing, 0u64, 0u64, all.clone())
+        assert bc_args_need_clone(mut bc, m, fn_missing, 0u64, 0u64, all.clone())
         let dup: Vec<u32> = all.clone()
         dup[n - 1u64] = 0u32
-        assert bc_args_need_u8_clone(mut bc, m, fn_, 0u64, 0u64, dup)
-        assert bc_args_need_u8_clone(mut bc, m, fn_, 1u64, 0u64, all.clone())
-        assert bc_args_need_u8_clone(mut bc, m, fn_, 0u64, 1u64, all.clone())
+        assert bc_args_need_clone(mut bc, m, fn_, 0u64, 0u64, dup)
+        assert bc_args_need_clone(mut bc, m, fn_, 1u64, 0u64, all.clone())
+        assert bc_args_need_clone(mut bc, m, fn_, 0u64, 1u64, all.clone())
     }
 }
 

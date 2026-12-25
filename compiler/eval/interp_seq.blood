@@ -500,7 +500,7 @@ priv fn seq_volatile_zero_typed(m: compiler.BirModule, mut h: Heap, cur: Val, el
 priv fn seq_counted_elem_needs_pos(m: compiler.BirModule, h: Heap, clk: EvalClock, func: u32, elem: u32, ev: Val) -> bool {
     if !eval_fn_has_counted(m, func) || !(ev is .Cell) { return false }
     let tmp_bc = ByteCode {}
-    eval_clone_u8_reg_plan(m, mut tmp_bc, h, func, elem, ev) is .Some
+    eval_clone_buf_reg_plan(m, mut tmp_bc, h, func, elem, ev) is .Some
         || (eval_has_harness_tape(clk) && eval_reg_may_hold_tape(m, mut tmp_bc, func, elem))
 }
 
@@ -1024,12 +1024,12 @@ priv fn eval_buf_get(m: compiler.BirModule, mut bc: ByteCode, dst: u32, source: 
 }
 
 @inline
-priv fn eval_clone_u8_reg_plan(m: compiler.BirModule, mut bc: ByteCode, h: Heap, func: u32, reg: u32, v: Val) -> Option<u32> {
+priv fn eval_clone_buf_reg_plan(m: compiler.BirModule, mut bc: ByteCode, h: Heap, func: u32, reg: u32, v: Val) -> Option<u32> {
     let has_bufs = h.bytes.len() > 0 || h.banks.len() > 0
     if !(v is .Cell) || (!has_bufs && !h.has_enum_cell) { return .None }
     let .Some(ty) = eval_reg_type_of(m, func, reg) else { return .None }
     let mask = bc_ty_clone_mask(mut bc, m, ty)
-    if (has_bufs && (mask & BC_CLONE_U8_BUF) != 0) || (h.has_enum_cell && (mask & BC_CLONE_CELL) != 0) { .Some(ty) } else { .None }
+    if (has_bufs && (mask & BC_CLONE_BUF) != 0) || (h.has_enum_cell && (mask & BC_CLONE_CELL) != 0) { .Some(ty) } else { .None }
 }
 
 @inline
@@ -1044,7 +1044,7 @@ priv fn eval_clone_reg_plan(m: compiler.BirModule, mut bc: ByteCode, h: Heap, fu
             let ty = eval_reg_type_of(m, func, reg) ?? STR_CLONE_ANY_TY
             let mask = bc_ty_clone_mask(mut bc, m, ty)
             let want_str = has_str && (mask & BC_CLONE_STR) != 0
-            let want_buf = has_bufs && (mask & BC_CLONE_U8_BUF) != 0
+            let want_buf = has_bufs && (mask & BC_CLONE_BUF) != 0
             let want_cell = has_cells && (mask & BC_CLONE_CELL) != 0
             if want_str || want_buf || want_cell { .Some((ty, want_buf || want_cell)) } else { .None }
         }
@@ -1052,10 +1052,10 @@ priv fn eval_clone_reg_plan(m: compiler.BirModule, mut bc: ByteCode, h: Heap, fu
     }
 }
 
-/// Clones owned reserved `str` (when `want_str`), owned `buf<u8>`, and boxed recursive-enum
+/// Clones owned reserved `str` (when `want_str`), owned `buf<T>`, and boxed recursive-enum
 /// cells (`is_cell`, gated by `h.has_enum_cell`) in one atomic cost/reserve/apply pass so mutating
-/// one owner of a cloned `buf<u8>` never degrades the sibling into a `Diff` snapshot.
-/// `want_buf` gates owned `buf<u8>` and `is_cell` enum traversal; when `!want_buf && !want_str`
+/// one owner of a cloned `buf<T>` never degrades the sibling into a `Diff` snapshot.
+/// `want_buf` gates owned `buf<T>` and `is_cell` enum traversal; when `!want_buf && !want_str`
 /// the function returns `v` unchanged without cloning `is_cell` enum cells.
 priv fn eval_clone_owned_val_with_str(m: compiler.BirModule, mut h: Heap, move v: Val, ty: u32, want_buf: bool, want_str: bool, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     if !want_buf {
@@ -1067,7 +1067,7 @@ priv fn eval_clone_owned_val_with_str(m: compiler.BirModule, mut h: Heap, move v
         if !h.has_reserved_str && !h.has_enum_cell { return .Cell(id) }
         if want_str && h.has_reserved_str { return heap_str_clone_val(m, mut h, move .Cell(id), ty, mut clk, f)? }
     }
-    let mode = (if want_str && h.has_reserved_str { BC_CLONE_STR } else { 0 }) | BC_CLONE_U8_BUF | BC_CLONE_CELL
+    let mode = (if want_str && h.has_reserved_str { BC_CLONE_STR } else { 0 }) | BC_CLONE_BUF | BC_CLONE_CELL
     heap_clone_cell_mode(m, mut h, id, ty, mode, mut clk, f)?
 }
 
@@ -1078,15 +1078,15 @@ priv fn eval_clone_owned_val(m: compiler.BirModule, mut h: Heap, move v: Val, ty
 priv fn eval_alloc_array_repeat_owned(m: compiler.BirModule, mut h: Heap, len: u64, item: Val, elem_ty: u32, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     if len > SEQ_MAX_ITEMS { fail Gap { what: limit_what.clone() } }
     let .Cell = item else { return heap_alloc_record_fill(mut h, len, item, limit_what, mut clk, f)? }
-    let mode = (if h.has_reserved_str { BC_CLONE_STR } else { 0 }) | BC_CLONE_U8_BUF | BC_CLONE_CELL
+    let mode = (if h.has_reserved_str { BC_CLONE_STR } else { 0 }) | BC_CLONE_BUF | BC_CLONE_CELL
     heap_clone_array_repeat(m, mut h, len, item, elem_ty, mode, limit_what, mut clk, f)?
 }
 
 priv fn eval_own_cell(kind: u8, tag: u32, move vs: Vec<Val>, mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     let cell: Cell = if kind == 0 { .Record(vs) }
-        else if kind == 1 { .Enum { variant: tag, fields: vs } }
-        else { .Closure { func: tag, captures: vs } }
-    heap_own(mut h, move cell, mut clk, f)?
+        else if kind == 2 { .Closure { func: tag, captures: vs } }
+        else { .Enum { variant: tag, fields: vs } }
+    heap_own(mut h, move cell, mut clk, f, if kind == 3 { 1 } else { 0 })?
 }
 
 /// Lazily indexes the current instruction's `single_use_dead` set for `eval_own_args` when
@@ -1117,9 +1117,9 @@ priv fn eval_own_large_can_move(m: compiler.BirModule, func: u32, bb: u64, ip: u
     }
 }
 
-/// Acquires `regs` into a `Record` (`kind == 0`), `Enum` (`kind == 1`), or heap `Closure`
-/// (`kind == 2`), cloning non-movable or repeated-before-last operands whose type contains an
-/// owned `buf<u8>` or boxed recursive-enum cells (`is_cell`, gated by `h.has_enum_cell`;
+/// Acquires `regs` into a `Record` (`kind == 0`), inline `Enum` (`kind == 1`), heap `Closure`
+/// (`kind == 2`), or boxed recursive `Enum` cell (`kind == 3`, one native allocation), cloning
+/// non-movable or repeated-before-last operands whose type contains an owned `buf<T>` or boxed recursive-enum cells (`is_cell`, gated by `h.has_enum_cell`;
 /// matching native `init_value`/`finish_copy`) and rolling back atomically on failure. Operand
 /// lists longer than 8 precompute later duplicates and the dead-register set once in O(n).
 priv fn eval_own_args(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, regs: Vec<u32>, kind: u8, tag: u32, f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> Val fails { Trap, Gap } {
@@ -1148,7 +1148,7 @@ priv fn eval_own_args(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64,
         for i in 0..n {
             let r = regs[i]
             let v = eval_reg(f, r)?
-            if eval_clone_u8_reg_plan(m, mut bc, h, f.func, r, v) is .Some(ty) {
+            if eval_clone_buf_reg_plan(m, mut bc, h, f.func, r, v) is .Some(ty) {
                 if dup_later[i] || !eval_own_large_can_move(m, f.func, bb, ip, r, mut dead_set) {
                     v = eval_clone_owned_val(m, mut h, move v, ty, true, mut clk, f)?
                 }
@@ -1159,7 +1159,7 @@ priv fn eval_own_args(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64,
         for i in 0..n {
             let r = regs[i]
             let v = eval_reg(f, r)?
-            if eval_clone_u8_reg_plan(m, mut bc, h, f.func, r, v) is .Some(ty) {
+            if eval_clone_buf_reg_plan(m, mut bc, h, f.func, r, v) is .Some(ty) {
                 let dup_later = for j in (i + 1)..n { if regs[j] == r { break true } } else { false }
                 if dup_later || !eval_can_move_in(m, f.func, bb, ip, r) {
                     v = eval_clone_owned_val(m, mut h, move v, ty, true, mut clk, f)?
@@ -1304,7 +1304,7 @@ priv fn eval_buf_push_owned(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip
     let cur = eval_load(place, f, h)?
     let ev = eval_reg(f, elem)?
     let clone_ty: Option<u32> = if eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, elem) {
-        eval_clone_u8_reg_plan(m, mut bc, h, f.func, elem, ev)
+        eval_clone_buf_reg_plan(m, mut bc, h, f.func, elem, ev)
     } else { .None }
     seq_buf_push_commit(m, place, cur, move ev, clone_ty, mut f, mut h, mut clk)?
 }
@@ -1362,7 +1362,7 @@ priv fn eval_buf_set_owned(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip:
     seq_bounds(f, bounds, i < heap_buf_len(h, buf)?)?
     let ev = eval_reg(f, elem)?
     let wm: WriteMode = if seq_place_is_stack_array(m, f, place) { .NoAlloc } else { .Native }
-    if eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, elem) && eval_clone_u8_reg_plan(m, mut bc, h, f.func, elem, ev) is .Some(ty) {
+    if eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, elem) && eval_clone_buf_reg_plan(m, mut bc, h, f.func, elem, ev) is .Some(ty) {
         let hmk = heap_mark(h)
         let cmk = eval_clock_mark(clk)
         let snap: Option<BufSetSnap> = if place.projections.len() > 0 { seq_buf_set_snap(h, buf, i, hmk.cells) } else { .None }

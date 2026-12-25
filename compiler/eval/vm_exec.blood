@@ -423,7 +423,8 @@ priv fn vm_alloc_agg_fast(op: u64, sub: u64, d: u64, bir_op: compiler.BirOp, mut
     if heap_gc_due(h, clk, f.lent_bytes) { return false }
     let got: Option<Val> = match bir_op {
         .MakeStruct { fields, .. } | .MakeTuple { elems: fields, .. } => heap_try_alloc_agg(mut h, fields, .None, f, mut clk)
-        .MakeEnum { fields, .. } | .ConstructRec { fields, .. } => heap_try_alloc_agg(mut h, fields, .Some(sub.to_u32()), f, mut clk)
+        .MakeEnum { fields, .. } => heap_try_alloc_agg(mut h, fields, .Some(sub.to_u32()), f, mut clk)
+        .ConstructRec { fields, .. } => heap_try_alloc_agg(mut h, fields, .Some(sub.to_u32()), f, mut clk, 1)
         _ => .None
     }
     if got is .Some(v) {

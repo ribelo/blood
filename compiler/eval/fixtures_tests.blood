@@ -24,7 +24,7 @@ priv fn eval_baked(m: compiler.BirModule, id: u32, ty: u32, mut h: Heap) -> Val 
 }
 
 /// Test-only wrapper around `heap_alloc_array_repeat_with_cell` that derives `check_cell` from
-/// `bc_ty_clone_mask` (omitting `BC_CLONE_U8_BUF` and tape detachment; shared by
+/// `bc_ty_clone_mask` (omitting `BC_CLONE_BUF` and tape detachment; shared by
 /// `interp_rt_cells_tests` and `interp_seq_tests`).
 priv fn heap_alloc_array_repeat(m: compiler.BirModule, mut h: Heap, len: u64, item: Val, elem_ty: u32, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     let check_cell = if len > 0 && h.has_enum_cell && item is .Cell {

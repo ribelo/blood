@@ -950,9 +950,11 @@ pub fn heap_put_move(mut h: Heap, move c: Cell) -> Val { heap_own_raw(mut h, mov
 /// [[heap_reserve_empty_buf]] and [[heap_reserve_empty_bytes]]), while non-empty buffers, byte
 /// banks, and escaping closures also bill `1` native allocation. Direct non-inline `Val.Str`
 /// elements also bill `clk.bytes` (without incrementing `clk.allocs` or `clk.heap_bytes`).
-pub fn heap_own(mut h: Heap, move c: Cell, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+/// `boxes` is the native allocation count of a plain cell itself: `1` for a `ConstructRec`
+/// recursive-enum cell, `0` for an inline aggregate.
+pub fn heap_own(mut h: Heap, move c: Cell, mut clk: EvalClock, f: EvalFrame, boxes: u64 = 0) -> Val fails { Trap, Gap } {
     let spend: Spend = match c {
-        .Record(fields) | .Enum { fields, .. } => Spend { host_bytes: heap_cell_bytes(fields.len()), native_allocs: 0 }
+        .Record(fields) | .Enum { fields, .. } => Spend { host_bytes: heap_cell_bytes(fields.len()), native_allocs: boxes }
         .StackClosure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: 0 }
         .Closure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: if captures.len() > 0 { 1 } else { 0 } }
         .Buf(items) => Spend { host_bytes: buf_host_bytes(items.len(), seq_cap_mul(8, items.len())), native_allocs: if items.len() > 0 { 1 } else { 0 } }
@@ -985,8 +987,9 @@ priv fn heap_alloc_array_repeat_with_cell(m: compiler.BirModule, mut h: Heap, le
     heap_clone_array_repeat(m, mut h, len, item, elem_ty, mode, limit_what, mut clk, f)?
 }
 
+/// Fast aggregate allocator; `boxes` bills the cell itself as in [[heap_own]].
 @inline
-pub fn heap_try_alloc_agg(mut h: Heap, regs: Vec<u32>, variant: Option<u32>, f: EvalFrame, mut clk: EvalClock) -> Option<Val> {
+pub fn heap_try_alloc_agg(mut h: Heap, regs: Vec<u32>, variant: Option<u32>, f: EvalFrame, mut clk: EvalClock, boxes: u64 = 0) -> Option<Val> {
     let n = regs.len()
     let extra_str: u64 = 0
     for r in regs {
@@ -994,7 +997,7 @@ pub fn heap_try_alloc_agg(mut h: Heap, regs: Vec<u32>, variant: Option<u32>, f: 
         if f.kinds[i] is .Boxed { extra_str = seq_cap_add(extra_str, val_host_str_bytes(f.boxed[i])) }
     }
     let cell_hb = heap_cell_bytes(n)
-    if !heap_try_reserve_with_host(mut clk, f.lent_bytes, Spend { host_bytes: cell_hb, native_allocs: 0 }, extra_str) { return .None }
+    if !heap_try_reserve_with_host(mut clk, f.lent_bytes, Spend { host_bytes: cell_hb, native_allocs: boxes }, extra_str) { return .None }
     let vs: Vec<Val> = Vec.with_capacity(n)
     for r in regs {
         let v = eval_val_at(f, r.to_u64())

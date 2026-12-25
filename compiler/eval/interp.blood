@@ -1103,9 +1103,9 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
             try {
                 let out = if len > 0u32 && item is Val.Cell {
                     let mask = bc_ty_clone_mask(mut bc, m, elem_ty)
-                    let want_u8 = (h.bytes.len() > 0u64 || h.banks.len() > 0u64) && (mask & BC_CLONE_U8_BUF) != 0u8
+                    let want_buf = (h.bytes.len() > 0u64 || h.banks.len() > 0u64) && (mask & BC_CLONE_BUF) != 0u8
                     let want_cell = h.has_enum_cell && (mask & BC_CLONE_CELL) != 0u8
-                    if want_u8 || want_cell {
+                    if want_buf || want_cell {
                         eval_alloc_array_repeat_owned(m, mut h, len.to_u64(), item, elem_ty, "array repeat materialization limit", mut clk, f)?
                     } else {
                         heap_alloc_array_repeat_with_cell(m, mut h, len.to_u64(), item, elem_ty, false, "array repeat materialization limit", mut clk, f)?
@@ -1218,7 +1218,9 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
         }
         compiler.BirOp.MakeEnum { dst, variant_idx, fields, .. } | compiler.BirOp.ConstructRec { dst, variant_idx, fields, .. } => {
             let di = eval_at(f, dst)?
-            let v = eval_make_tape(m, mut bc, bb, ip, fields, MakeTapeKind.Enum, variant_idx, f, mut h, mut clk)?
+            // Native `ConstructRec` boxes its variant in one heap cell; `MakeEnum` stays inline.
+            let kind = if op is compiler.BirOp.ConstructRec { MakeTapeKind.RecCell } else { MakeTapeKind.Enum }
+            let v = eval_make_tape(m, mut bc, bb, ip, fields, kind, variant_idx, f, mut h, mut clk)?
             eval_put(mut f, di, move v); EvalNext.Continue
         }
         compiler.BirOp.BufGet { dst, source, index: idx, bounds, take } => { eval_inst_buf_get(m, mut bc, dst, source, idx, bounds, take, mut f, mut h, mut clk)?; EvalNext.Continue }
@@ -1755,13 +1757,14 @@ priv fn eval_inst_buf_pop(m: compiler.BirModule, mut bc: ByteCode, dst: u32, pla
 }
 
 @derive(Copy)
-priv enum MakeTapeKind { Record, Enum, Closure }
+priv enum MakeTapeKind { Record, Enum, Closure, RecCell }
 
 priv fn eval_make_tape_kind_u8(kind: MakeTapeKind) -> u8 {
     match kind {
         MakeTapeKind.Record => 0u8
         MakeTapeKind.Enum => 1u8
         MakeTapeKind.Closure => 2u8
+        MakeTapeKind.RecCell => 3u8
     }
 }
 
@@ -2025,7 +2028,7 @@ priv fn eval_detach_make(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u
         }
         let cell: Cell = match kind {
             MakeTapeKind.Record => Cell.Record { fields }
-            MakeTapeKind.Enum => Cell.Enum { variant, fields }
+            MakeTapeKind.Enum | MakeTapeKind.RecCell => Cell.Enum { variant, fields }
             MakeTapeKind.Closure => Cell.Closure { func: cfunc, captures: fields }
         }
         h.cells[k] = HeapEntry.Plain { cell }

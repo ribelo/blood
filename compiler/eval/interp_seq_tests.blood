@@ -1506,8 +1506,8 @@ test "MakeStruct, MakeTuple, MakeEnum, ConstructRec, and MakeFn detach live or r
     assert heap_id(heap_enum_at(hmv, eval_reg(fmv, 4)?, 1u32, 0u64)?)?.raw == bmid
     assert heap_id(heap_enum_at(hmv, eval_reg(fmv, 5)?, 1u32, 0u64)?)?.raw == bmid
     assert match heap_get(hmv, heap_id(eval_reg(fmv, 6)?)?)? { Cell.Closure { captures, .. } => heap_id(captures[0])?.raw == bmid, _ => false }
-    // Only the 1 heap allocation for the Cell.Closure environment itself; 0 buf<u8> clone allocs/copies.
-    assert cmv.allocs == am0 + 1u64 && heap_copies_total(hmv) == cpm0 && heap_cap(hmv, bm)? is .Some(64)
+    // Only the ConstructRec cell and the Cell.Closure environment themselves; 0 buf<u8> clone allocs/copies.
+    assert cmv.allocs == am0 + 2u64 && heap_copies_total(hmv) == cpm0 && heap_cap(hmv, bm)? is .Some(64)
 
     // 3. Atomic rollback when the 2nd operand or outer cell allocation exceeds budget.
     md.functions[0].function.counted = Option.Some(r3_counted_single(8, 1, 1, Option.None, Option.None))
@@ -2143,10 +2143,10 @@ test "eval_clone_reg_plan, BufGet, and MakeStruct reuse ByteCode type masks per 
     assert !bc.ty_masks_ready
     assert eval_clone_reg_plan(m, mut bc, h, 0, 1u32, w) is Option.Some((8u32, true))
     assert bc.ty_masks_ready
-    assert eval_clone_u8_reg_plan(m, mut bc, h, 0, 1u32, w) is Option.Some(8u32)
+    assert eval_clone_buf_reg_plan(m, mut bc, h, 0, 1u32, w) is Option.Some(8u32)
     assert eval_clone_reg_plan(m, mut bc, h, 0, 2u32, w) is Option.Some((15u32, true))
-    assert eval_clone_u8_reg_plan(m, mut bc, h, 0, 2u32, w) is Option.Some(15u32)
-    assert eval_clone_reg_plan(m, mut bc, h, 0, 3u32, w) is Option.None
+    assert eval_clone_buf_reg_plan(m, mut bc, h, 0, 2u32, w) is Option.Some(15u32)
+    assert eval_clone_reg_plan(m, mut bc, h, 0, 3u32, w) is Option.Some((2u32, true))
     assert eval_clone_reg_plan(m, mut bc, h, 0, 4u32, w) is Option.Some((13u32, true))
 
     let outer = heap_alloc_empty_buf(mut h)
@@ -2191,9 +2191,10 @@ priv fn b1771_list_module(entry: compiler.BirFunctionEntry) -> compiler.BirModul
     m
 }
 
-test "b1771: cloning recursive-enum cells bills native_allocs and traps under max_heap_allocs: 0" {
+test "b1771: cloning recursive-enum cells bills native_allocs and traps under a tight max_heap_allocs" {
     // (a) Copy, LoadPlace(Copy), and repeated-arg MakeTuple([x, x]) on a pre-existing Cons(1, Nil)
-    // trap HeapBudgetExceeded under max_heap_allocs: 0 in both fast and traced runs, and succeed at 1.
+    // trap HeapBudgetExceeded under max_heap_allocs: 1 (spent by the ConstructRec itself) in both
+    // fast and traced runs, and succeed at 2.
     let copy_ops: Vec<compiler.BirOp> = [
         interp_u(0, 1u64),
         compiler.BirOp.MakeEnum { dst: 1, enum_hash: 1u32, variant_idx: 0u32, fields: [] },
@@ -2201,13 +2202,13 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
         compiler.BirOp.Copy { dst: 3u32, src: 2u32 },
         compiler.BirOp.MakeTuple { dst: 4u32, ty: 4u32, elems: [2u32, 3u32] },
     ]
-    for limit in [0u64, 1u64] {
+    for limit in [1u64, 2u64] {
         let blk = interp_block(0, copy_ops, interp_ret(4))
         blk.insts[3].ownership = Option.Some(compiler.OwnershipOp.CopyReg { dst: 3u32, src: compiler.BirValueUse.Acquire { reg: 2u32 } })
         let f = interp_function(0, [blk], [0, 3, 3, 3, 4], [], [])
         f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(limit), max_steps: Option.None })
         let m = b1771_list_module(f)
-        if limit == 0u64 {
+        if limit == 1u64 {
             let h = heap_new()
             assert try { let _ = run(m, 0, [], mut h, Budget { max_steps: 100 })?; false } catch { Trap { kind, .. } => kind is compiler.BirTrapKind.HeapBudgetExceeded, Gap { .. } => false }
             assert eval_trace(m, 0, [], Budget { max_steps: 100 }, .None) is TraceAnswer.Trap { trap, .. } && trap.kind is compiler.BirTrapKind.HeapBudgetExceeded
@@ -2229,13 +2230,13 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
         compiler.BirOp.LoadPlace { dst: 3u32, place: interp_root(0) },
         compiler.BirOp.MakeTuple { dst: 4u32, ty: 4u32, elems: [2u32, 3u32] },
     ]
-    for limit in [0u64, 1u64] {
+    for limit in [1u64, 2u64] {
         let blk = interp_block(0, lp_ops, interp_ret(4))
         blk.insts[4].ownership = Option.Some(compiler.OwnershipOp.Copy { dst: 3u32, access: compiler.BirMem.Root { at: interp_root(0) } })
         let f = interp_function(0, [blk], [0, 3, 3, 3, 4], [interp_slot(0, 3u32)], [])
         f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(limit), max_steps: Option.None })
         let m = b1771_list_module(f)
-        if limit == 0u64 {
+        if limit == 1u64 {
             let h = heap_new()
             assert try { let _ = run(m, 0, [], mut h, Budget { max_steps: 100 })?; false } catch { Trap { kind, .. } => kind is compiler.BirTrapKind.HeapBudgetExceeded, Gap { .. } => false }
             assert eval_trace(m, 0, [], Budget { max_steps: 100 }, .None) is TraceAnswer.Trap { trap, .. } && trap.kind is compiler.BirTrapKind.HeapBudgetExceeded
@@ -2255,7 +2256,7 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
         compiler.BirOp.ConstructRec { dst: 2, enum_hash: 1u32, variant_idx: 1u32, fields: [0u32, 1u32] },
         compiler.BirOp.MakeTuple { dst: 3u32, ty: 4u32, elems: [2u32, 2u32] },
     ]
-    for limit in [0u64, 1u64] {
+    for limit in [1u64, 2u64] {
         let blk = interp_block(0, rep_ops, interp_ret(3))
         let ct = r3_counted_single(4, 0, 4, Option.None, Option.None)
         ct.blocks[0].insts[3].single_use_dead = [2u32]
@@ -2263,7 +2264,7 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
         f.function.counted = Option.Some(ct)
         f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(limit), max_steps: Option.None })
         let m = b1771_list_module(f)
-        if limit == 0u64 {
+        if limit == 1u64 {
             let h = heap_new()
             assert try { let _ = run(m, 0, [], mut h, Budget { max_steps: 100 })?; false } catch { Trap { kind, .. } => kind is compiler.BirTrapKind.HeapBudgetExceeded, Gap { .. } => false }
             assert eval_trace(m, 0, [], Budget { max_steps: 100 }, .None) is TraceAnswer.Trap { trap, .. } && trap.kind is compiler.BirTrapKind.HeapBudgetExceeded
@@ -2278,7 +2279,7 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
         }
     }
 
-    // (b) Single-use moved Cons(1, Nil) into MakeTuple([x]) succeeds with 0 native allocs at budget 0.
+    // (b) Single-use moved Cons(1, Nil) into MakeTuple([x]) bills only its ConstructRec: budget 1.
     let mv_ops: Vec<compiler.BirOp> = [
         interp_u(0, 1u64),
         compiler.BirOp.MakeEnum { dst: 1, enum_hash: 1u32, variant_idx: 0u32, fields: [] },
@@ -2291,7 +2292,7 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
     mv_ct.blocks[0].insts[3].single_use_dead = [2u32]
     let mv_f = interp_function(0, [mv_blk], [0, 3, 3, 5], [], [])
     mv_f.function.counted = Option.Some(mv_ct)
-    mv_f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(0u64), max_steps: Option.None })
+    mv_f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(1u64), max_steps: Option.None })
     let mv_m = b1771_list_module(mv_f)
     let mv_h = heap_new()
     let mv_v = run(mv_m, 0, [], mut mv_h, Budget { max_steps: 100 })?
@@ -2341,19 +2342,19 @@ test "b1771: cloning recursive-enum cells bills native_allocs and traps under ma
     assert heap_enum_at(hs, it2, 2u32, 0u64)? is Val.Str { cap: 24u64, .. }
     assert heap_enum_at(hs, it2, 2u32, 1u64)? is Val.Str { cap: 384u64, .. }
 
-    // (d) MakeArrayRepeat on scalar-only Cons(1, Nil) with len 3 bills 3 native allocs.
+    // (d) MakeArrayRepeat on scalar-only Cons(1, Nil) with len 3 bills 3 native allocs past its ConstructRec.
     let arr_ops: Vec<compiler.BirOp> = [
         interp_u(0, 1u64),
         compiler.BirOp.MakeEnum { dst: 1, enum_hash: 1u32, variant_idx: 0u32, fields: [] },
         compiler.BirOp.ConstructRec { dst: 2, enum_hash: 1u32, variant_idx: 1u32, fields: [0u32, 1u32] },
         compiler.BirOp.MakeArrayRepeat { dst: 3u32, elem_ty: 3u32, len: 3u32, elem: 2u32 },
     ]
-    for limit in [2u64, 3u64] {
+    for limit in [3u64, 4u64] {
         let blk = interp_block(0, arr_ops, interp_ret(3))
         let f = interp_function(0, [blk], [0, 3, 3, 7], [], [])
         f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(limit), max_steps: Option.None })
         let m = b1771_list_module(f)
-        if limit == 2u64 {
+        if limit == 3u64 {
             let h = heap_new()
             assert try { let _ = run(m, 0, [], mut h, Budget { max_steps: 100 })?; false } catch { Trap { kind, .. } => kind is compiler.BirTrapKind.HeapBudgetExceeded, Gap { .. } => false }
         } else {
@@ -2680,7 +2681,7 @@ priv fn b1943_cons2_const(def: u32, ty: u32) -> compiler.BirConstDef {
 }
 
 test "LoadConstDef clones recursive-enum cells across Run, Ready, baked, and const_batch_value (b1943)" {
-    // Counted caller: first LoadConstDef runs the const and clones its two Cons cells (+2), second
+    // Counted caller: first LoadConstDef runs the const (+2) and clones its two Cons cells (+2), second
     // hits the memo and clones again (+2); both reads are fresh CellIds.
     let load_fn = interp_function(0, [interp_block(0, [compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 }], interp_ret(0))], [3u32], [], [])
     load_fn.function.counted = Option.Some(r3_counted_single(1, 0, 1, Option.None, Option.None))
@@ -2693,13 +2694,13 @@ test "LoadConstDef clones recursive-enum cells across Run, Ready, baked, and con
     let c1 = ans1.value.clone()
     let memo_val = match clk.const_memo[0] { Option.Some(value) => value.clone(), Option.None => fail Gap { what: "expected memoized const" } }
     let memo_id = heap_id(memo_val.clone())?.raw
-    assert clk.allocs == 2u64 && clk.const_phase[0] is ConstPhase.Done
+    assert clk.allocs == 4u64 && clk.const_phase[0] is ConstPhase.Done
     assert heap_id(c1.clone())?.raw != memo_id && heap_enum_tag(h, c1.clone())? == 1u32
     assert heap_id(heap_enum_at(h, c1.clone(), 1u32, 1u64)?)?.raw != heap_id(heap_enum_at(h, memo_val.clone(), 1u32, 1u64)?)?.raw
     let bc2 = bc_new(m); let cap2 = TraceCapture {}; let dl2 = NoDeadline {}
     let ans2 = eval_run_deadline(m, eval_callees(m), 0u32, [], mut h, meta_hosts_empty(), mut cap2, mut bc2, mut clk, mut dl2)?
     let c2 = ans2.value.clone()
-    assert clk.allocs == 4u64 && heap_id(c2.clone())?.raw != memo_id && heap_id(c2.clone())?.raw != heap_id(c1.clone())?.raw
+    assert clk.allocs == 6u64 && heap_id(c2.clone())?.raw != memo_id && heap_id(c2.clone())?.raw != heap_id(c1.clone())?.raw
 
     // A tight caller allocation pool refuses the Ready clone before touching the heap or clock.
     let fr = eval_frame_with([Val.Unit], [], 0u32, 0)
@@ -2711,11 +2712,11 @@ test "LoadConstDef clones recursive-enum cells across Run, Ready, baked, and con
         let _ = eval_inst(m, [], 0, 0, compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 }, Option.None, Option.None, 0, mut fr, mut h, mut clk, mut pend, mut bc_t)?
         false
     } catch { Trap { kind, .. } => kind is compiler.BirTrapKind.HeapBudgetExceeded, Gap { .. } => false }
-    assert heap_mark(h) == mk_t && clk.allocs == 4u64 && clk.alloc_pools[0] == 1u64 && clk.const_phase[0] is ConstPhase.Done
+    assert heap_mark(h) == mk_t && clk.allocs == 6u64 && clk.alloc_pools[0] == 1u64 && clk.const_phase[0] is ConstPhase.Done
     let memo_after = match clk.const_memo[0] { Option.Some(value) => value.clone(), Option.None => fail Gap { what: "expected memoized const" } }
     assert heap_id(memo_after)?.raw == memo_id
 
-    // Uncounted caller never clones: LoadConstDef returns the memo cell itself with 0 allocs.
+    // Uncounted caller never clones: LoadConstDef returns the memo cell itself, so only the init pays.
     let unc_fn = interp_function(0, [interp_block(0, [compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 }], interp_ret(0))], [3u32], [], [])
     let m_unc = b1771_list_module(unc_fn)
     m_unc.consts = [b1943_cons2_const(0u32, 3u32)]
@@ -2724,7 +2725,7 @@ test "LoadConstDef clones recursive-enum cells across Run, Ready, baked, and con
     let bc_u = bc_new(m_unc); let cap_u = TraceCapture {}; let dl_u = NoDeadline {}
     let ans_u = eval_run_deadline(m_unc, eval_callees(m_unc), 0u32, [], mut h_unc, meta_hosts_empty(), mut cap_u, mut bc_u, mut clk_unc, mut dl_u)?
     let unc_memo = match clk_unc.const_memo[0] { Option.Some(value) => value.clone(), Option.None => fail Gap { what: "expected memoized const" } }
-    assert clk_unc.allocs == 0u64 && heap_id(ans_u.value.clone())?.raw == heap_id(unc_memo)?.raw
+    assert clk_unc.allocs == 2u64 && heap_id(ans_u.value.clone())?.raw == heap_id(unc_memo)?.raw
 
     // A Nil const (non-is_cell variant) costs 0 native allocs and keeps the memo cell.
     let nil_init = interp_function(0, [interp_block(0, [compiler.BirOp.MakeEnum { dst: 0, enum_hash: 1u32, variant_idx: 0u32, fields: [] }], interp_ret(0))], [3u32], [], [])
@@ -3032,11 +3033,12 @@ priv fn b1943_run_pair(do_run: bool, with_cons: bool, limit: u64, str_cap: u64) 
 test "const clone skips cap>0 str in unbaked consts and keeps sealed buf<u8> shared (b1943)" {
     for do_run in [false, true] {
         for with_cons in [false, true] {
-            let want_allocs = if with_cons { 1u64 } else { 0u64 }
+            // The load clones the Cons cell; a run of the init builds it first.
+            let want_allocs = if !with_cons { 0u64 } else if do_run { 2u64 } else { 1u64 }
             // `do_run` memoizes at the const boundary, which normalizes `Val.Str.cap` to `0`; the
             // synthetic pre-populated `const_memo` keeps `cap: 64` to exercise `want_str = false`.
             let want_cap = if do_run { 0u64 } else { 64u64 }
-            let ok = b1943_run_pair(do_run, with_cons, 1u64, 64u64)?
+            let ok = b1943_run_pair(do_run, with_cons, want_allocs, 64u64)?
             assert !ok.trapped && ok.allocs == want_allocs
             assert ok.str_cap == want_cap && ok.str_len == 24u64
             if with_cons {
@@ -3044,7 +3046,7 @@ test "const clone skips cap>0 str in unbaked consts and keeps sealed buf<u8> sha
             } else {
                 assert ok.result_id == ok.memo_id && ok.list_id == ok.memo_list_id
             }
-            let zero = b1943_run_pair(do_run, with_cons, 0u64, 64u64)?
+            let zero = b1943_run_pair(do_run, with_cons, if with_cons { want_allocs - 1u64 } else { 0u64 }, 64u64)?
             if with_cons {
                 assert zero.trapped
             } else {
@@ -3085,14 +3087,14 @@ test "const clone skips cap>0 str in unbaked consts and keeps sealed buf<u8> sha
     assert heap_id(got_buf.clone())?.raw == bbuf_id && heap_buf_len(h, got_buf)? == 2u64
 }
 
-test "const boundary str cap keeps LoadConstDef + MakeArrayRepeat(1) at two allocs and caches staged arrays (b1943)" {
+test "const boundary str cap keeps LoadConstDef + MakeArrayRepeat(1) at one clone alloc each and caches staged arrays (b1943)" {
     let call_ops: Vec<compiler.BirOp> = [
         compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 },
         compiler.BirOp.MakeArrayRepeat { dst: 1, elem_ty: 9u32, len: 1u32, elem: 0u32 },
     ]
     let call_fn = interp_function(0, [interp_block(0, call_ops, interp_ret(1))], [9u32, 9u32], [], [])
     call_fn.function.counted = Option.Some(r3_counted_single(2, 0, 2, Option.None, Option.None))
-    call_fn.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(2u64), max_steps: Option.None })
+    call_fn.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(3u64), max_steps: Option.None })
     let m = b1943_pair_module(call_fn, true, true)
     let s = str_repeat_x(24u64)
     let h = heap_new()
@@ -3101,9 +3103,9 @@ test "const boundary str cap keeps LoadConstDef + MakeArrayRepeat(1) at two allo
     clk.const_memo[1] = Option<Val>.Some(Val.Str { s: s.clone(), cap: 64u64 })
     let bc = bc_new(m); let cap = TraceCapture {}; let dl = NoDeadline {}
     let ans = eval_run_deadline(m, eval_callees(m), 0u32, [], mut h, meta_hosts_empty(), mut cap, mut bc, mut clk, mut dl)?
-    // Run path: 1 alloc for the LoadConstDef Cons clone, 1 for MakeArrayRepeat's Cons clone (the
-    // str cap was normalized to 0 at the const boundary, so no third native alloc).
-    assert clk.allocs == 2u64 && clk.const_phase[0] is ConstPhase.Done
+    // Run path: 1 alloc for the init ConstructRec, 1 for the LoadConstDef Cons clone, 1 for MakeArrayRepeat's Cons clone (the
+    // str cap was normalized to 0 at the const boundary, so no fourth native alloc).
+    assert clk.allocs == 3u64 && clk.const_phase[0] is ConstPhase.Done
     let arr = ans.value.clone()
     let pair = heap_record_at(h, arr, 0u64)?
     match heap_record_at(h, pair, 1u64)? {
@@ -3127,14 +3129,14 @@ test "const boundary str cap keeps LoadConstDef + MakeArrayRepeat(1) at two allo
         _ => fail Gap { what: "expected repeated pair str field" }
     }
 
-    // max_heap_allocs: 1 lets LoadConstDef spend its 1 alloc, then MakeArrayRepeat traps.
+    // max_heap_allocs: 2 lets LoadConstDef spend its 2 allocs, then MakeArrayRepeat traps.
     let trap_ops: Vec<compiler.BirOp> = [
         compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 },
         compiler.BirOp.MakeArrayRepeat { dst: 1, elem_ty: 9u32, len: 1u32, elem: 0u32 },
     ]
     let trap_fn = interp_function(0, [interp_block_at(0, trap_ops, [Option<u32>.None, Option<u32>.Some(88u32)], interp_ret(1))], [9u32, 9u32], [], [])
     trap_fn.function.counted = Option.Some(r3_counted_single(2, 0, 2, Option.None, Option.None))
-    trap_fn.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(1u64), max_steps: Option.None })
+    trap_fn.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(2u64), max_steps: Option.None })
     let m_trap = b1943_pair_module(trap_fn, true, true)
     let h_t = heap_new()
     let clk_t = eval_clock(m_trap, Budget { max_steps: 200 }, Option<u8>.None, Reach {})
@@ -3148,7 +3150,7 @@ test "const boundary str cap keeps LoadConstDef + MakeArrayRepeat(1) at two allo
         Trap { kind, func, site, .. } => kind is compiler.BirTrapKind.HeapBudgetExceeded && func == 0u32 && site is Option.Some(88u32)
         Gap { .. } => false
     }
-    assert trapped && clk_t.allocs == 1u64
+    assert trapped && clk_t.allocs == 2u64
 
     // A staged baked array loaded twice in a loop hits the staged-const cache: 0 allocs, 1 entry.
     let root0 = interp_root(0)
@@ -3186,7 +3188,7 @@ test "const boundary str cap keeps LoadConstDef + MakeArrayRepeat(1) at two allo
 test "ConstLoad.Run traps carry caller origin, trace, memo, and alloc scope order (b1943)" {
     let load_fn = interp_function(0, [interp_block_at(0, [compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 }], [Option<u32>.Some(77u32)], interp_ret(0))], [3u32], [], [])
     load_fn.function.counted = Option.Some(r3_counted_single(1, 0, 1, Option.None, Option.None))
-    load_fn.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(1u64), max_steps: Option.None })
+    load_fn.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(3u64), max_steps: Option.None })
     let m = b1771_list_module(load_fn)
     m.consts = [b1943_cons2_const(0u32, 3u32)]
     let h = heap_new()
@@ -3205,20 +3207,20 @@ test "ConstLoad.Run traps carry caller origin, trace, memo, and alloc scope orde
     assert cap.ring.written > 0u64 && cap.ring.events.len() > 0u64
     assert clk.const_phase[0] is ConstPhase.Done && clk.const_memo[0] is Option.Some
 
-    // The init_fn's own max_heap_allocs: 0 pool is popped before the caller's clone, so the
-    // caller's max_heap_allocs: 2 pool pays for both fresh Cons cells.
+    // The init_fn's own max_heap_allocs: 2 pool is spent by its two ConstructRec and popped before
+    // the caller's clone, so the caller's max_heap_allocs: 4 pool pays for the init and both fresh cells.
     let init2 = b1943_cons2_const(0u32, 3u32)
-    init2.init_fn.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(0u64), max_steps: Option.None })
+    init2.init_fn.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(2u64), max_steps: Option.None })
     let load2 = interp_function(0, [interp_block(0, [compiler.BirOp.LoadConstDef { dst: 0, def_hash: 0 }], interp_ret(0))], [3u32], [], [])
     load2.function.counted = Option.Some(r3_counted_single(1, 0, 1, Option.None, Option.None))
-    load2.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(2u64), max_steps: Option.None })
+    load2.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option<u64>.Some(4u64), max_steps: Option.None })
     let m2 = b1771_list_module(load2)
     m2.consts = [init2]
     let h2 = heap_new()
     let clk2 = eval_clock(m2, Budget { max_steps: 200 }, Option<u8>.None, Reach {})
     let bc2 = bc_new(m2); let cap2 = TraceCapture {}; let dl2 = NoDeadline {}
     let ans2 = eval_run_deadline(m2, eval_callees(m2), 0u32, [], mut h2, meta_hosts_empty(), mut cap2, mut bc2, mut clk2, mut dl2)?
-    assert clk2.allocs == 2u64
+    assert clk2.allocs == 4u64
     let memo2 = match clk2.const_memo[0] { Option.Some(v) => v.clone(), Option.None => fail Gap { what: "expected memoized const" } }
     assert heap_id(ans2.value.clone())?.raw != heap_id(memo2.clone())?.raw
     assert heap_enum_tag(h2, ans2.value.clone())? == 1u32 && eval_bits(heap_enum_at(h2, ans2.value.clone(), 1u32, 0u64)?)? == 1u64
@@ -4259,7 +4261,7 @@ test "shared binary clone DAG fails the materialization limit atomically" {
     assert heap_mark(h) == mk && clk.bytes == 0u64 && clk.allocs == 0u64 && clk.heap_bytes == 0u64 && clk.alloc_pools[0] == 1u64
 }
 
-test "owned buf<u8> clone gate skips detach when BC_CLONE_U8_BUF is unset" {
+test "owned buf<u8> clone gate skips detach when BC_CLONE_BUF is unset" {
     let m = compiler.empty_module()
     m.types.push(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 })
     m.types.push(compiler.ty_buf(0u32))
@@ -5087,4 +5089,115 @@ test "VM and LLVM stay aligned on baked const structs with vs without recursive 
     let bcp = bc_new(m_plain); let capp = TraceCapture {}; let dlp = NoDeadline {}
     let ansp = eval_run_deadline(m_plain, eval_callees(m_plain), 0u32, [], mut hp, meta_hosts_empty(), mut capp, mut bcp, mut clkp, mut dlp)?
     assert clkp.allocs == 0u64 && eval_bits(ansp.value)? == 7u64
+}
+
+/// Allocates `count` zeros into a `buf<elem_ty>` (`buf_ty`), wraps it as `wrap` says, and copies the
+/// result once while the original stays live. Returns `(original, copy)`.
+priv fn owned_buf_copy_module(elem_ty: u32, buf_ty: u32, wrap: Option<(compiler.BirOp, u32)>, count: u64, heap: Option<u64>, copies: Option<u64>) -> compiler.BirModule {
+    let elem = if elem_ty == 5u32 { compiler.BirOp.StrConst { dst: 1, value: "a" } } else { interp_u(1, 0u64) }
+    let ops: Vec<compiler.BirOp> = [interp_u(0, count), elem, compiler.BirOp.BufFilled { dst: 2, count: 0, elem_ty, elem: 1 }]
+    let (src, ty): (u32, u32) = match wrap { .Some((op, t)) => { ops.push(op.clone()); (3u32, t) }, .None => (2u32, buf_ty) }
+    let at = ops.len()
+    ops.push(compiler.BirOp.Copy { dst: 4, src })
+    ops.push(compiler.BirOp.MakeTuple { dst: 5, ty: 16u32, elems: [src, 4u32] })
+    let blk = interp_block(0, ops, interp_ret(5))
+    blk.insts[at].ownership = Option.Some(compiler.OwnershipOp.CopyReg { dst: 4u32, src: compiler.BirValueUse.Acquire { reg: src } })
+    let f = interp_function(0, [blk], [0u32, elem_ty, buf_ty, ty, ty, 16u32], [], [])
+    f.function.budget = Option.Some(compiler.BirBudget { max_buffer_copies: copies, max_heap_allocs: heap, max_steps: Option.None })
+    let m = seq_u8_clone_types_module(f)
+    m.types.push(compiler.BirTypeNode.Tuple { items: [ty, ty] })                                      // 16
+    m.types.push(compiler.BirTypeNode.Buf { elem: 5u32 })                                             // 17: buf<str>
+    m.types.push(compiler.BirTypeNode.Buf { elem: 1u32 })                                             // 18: buf<bool>
+    m.types.push(compiler.BirTypeNode.Struct { def: 40u32 })                                          // 19: Box<u64> { slot: buf<u64> }
+    m.types.push(compiler.BirTypeNode.Enum { def: 41u32 })                                            // 20: Option<buf<u64>>
+    m.types.push(compiler.BirTypeNode.Tuple { items: [2u32, 0u32] })                                  // 21: (buf<u64>, u64)
+    m.structs.push(compiler.BirStructDef { def: 40u32, fields: [compiler.BirField { name: "slot", ty: 2u32 }], field_ranges: [Option.None] })
+    m.enums.push(compiler.BirEnumDef {
+        def: 41u32,
+        variants: [
+            compiler.BirVariantDef { name: "Some", fields: [compiler.BirField { name: "value", ty: 2u32 }], field_ranges: [Option.None] },
+            compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+        ],
+        group: [41u32],
+    })
+    m
+}
+
+/// How a run of `m` ends: `ok`, `trap` on its heap budget, or `gap` for the caller's native fallback.
+priv fn owned_buf_copy_end(m: compiler.BirModule, traced: bool) -> str {
+    if traced {
+        return match eval_trace(m, 0, [], Budget { max_steps: 100 }, .None) { .Ok => "ok", .Trap { trap, .. } if trap.kind is compiler.BirTrapKind.HeapBudgetExceeded => "trap", .Trap => "other", _ => "gap" }
+    }
+    let h = heap_new()
+    try { let _ = run(m, 0, [], mut h, Budget { max_steps: 100 })?; "ok" } catch {
+        Trap { kind, .. } => if kind is compiler.BirTrapKind.HeapBudgetExceeded { "trap" } else { "other" }
+        Gap { .. } => "gap"
+    }
+}
+
+test "copying an owned buf<T> of any element spends max_heap_allocs and max_buffer_copies (#2358)" {
+    let cases: Vec<(str, u32, u32, Option<(compiler.BirOp, u32)>)> = [
+        ("buf<u64>", 0u32, 2u32, .None),
+        ("buf<str>", 5u32, 17u32, .None),
+        ("Box<u64>", 0u32, 2u32, .Some((compiler.BirOp.MakeStruct { dst: 3, struct_hash: 40u32, fields: [2u32] }, 19u32))),
+        ("Option<buf<u64>>", 0u32, 2u32, .Some((compiler.BirOp.MakeEnum { dst: 3, enum_hash: 41u32, variant_idx: 0u32, fields: [2u32] }, 20u32))),
+        ("(buf<u64>, u64)", 0u32, 2u32, .Some((compiler.BirOp.MakeTuple { dst: 3, ty: 21u32, elems: [2u32, 0u32] }, 21u32))),
+    ]
+    for (name, elem_ty, buf_ty, wrap) in cases {
+        for traced in [false, true] {
+            // The fill spends one allocation, so the copy is the second, and it is the one copy.
+            assert "${name} ${owned_buf_copy_end(owned_buf_copy_module(elem_ty, buf_ty, wrap, 3u64, .Some(1u64), .None), traced)}" == "${name} trap"
+            assert "${name} ${owned_buf_copy_end(owned_buf_copy_module(elem_ty, buf_ty, wrap, 3u64, .Some(2u64), .Some(1u64)), traced)}" == "${name} ok"
+            assert "${name} ${owned_buf_copy_end(owned_buf_copy_module(elem_ty, buf_ty, wrap, 3u64, .None, .Some(0u64)), traced)}" == "${name} gap"
+            // An empty buffer has no block to copy.
+            assert "${name} ${owned_buf_copy_end(owned_buf_copy_module(elem_ty, buf_ty, wrap, 0u64, .Some(0u64), .Some(0u64)), traced)}" == "${name} ok"
+        }
+    }
+
+    // The two owners share nothing: growing one leaves the other as it was, on its own block.
+    let m = owned_buf_copy_module(0u32, 2u32, .None, 3u64, .None, .None)
+    let h = heap_new()
+    let clk = eval_clock(m, Budget { max_steps: 100 }, .None, Reach {})
+    let v = run(m, 0, [], mut h, Budget { max_steps: 100 })?
+    let a = heap_record_at(h, v, 0u64)?; let b = heap_record_at(h, v, 1u64)?
+    assert heap_id(a)?.raw != heap_id(b)?.raw && heap_buf_len(h, b)? == 3u64 && heap_cap(h, b)? is .Some(cap) && cap >= 3u64
+    let grown = heap_buf_push(mut h, b, .Bits(7u64), mut clk, t_frame())?
+    assert heap_buf_len(h, grown)? == 4u64 && heap_buf_len(h, a)? == 3u64 && eval_bits(heap_buf_at(h, a, 2u64)?)? == 0u64
+}
+
+test "constructing a recursive-enum cell spends max_heap_allocs, an inline variant does not (#2358)" {
+    // Cons(1, Cons(2, Nil)): two boxed cells around an inline Nil.
+    let ops: Vec<compiler.BirOp> = [
+        interp_u(0, 1u64),
+        compiler.BirOp.MakeEnum { dst: 1, enum_hash: 1u32, variant_idx: 0u32, fields: [] },
+        interp_u(2, 2u64),
+        compiler.BirOp.ConstructRec { dst: 3, enum_hash: 1u32, variant_idx: 1u32, fields: [2u32, 1u32] },
+        compiler.BirOp.ConstructRec { dst: 4, enum_hash: 1u32, variant_idx: 1u32, fields: [0u32, 3u32] },
+    ]
+    for (limit, want) in [(0u64, "trap"), (1u64, "trap"), (2u64, "ok")] {
+        let f = interp_function(0, [interp_block(0, ops, interp_ret(4))], [0u32, 3u32, 0u32, 3u32, 3u32], [], [])
+        f.function.budget = r3_budget(limit)
+        let m = b1771_list_module(f)
+        for traced in [false, true] { assert owned_buf_copy_end(m, traced) == want }
+    }
+    // The same initializer as a const: its own budget refuses the first cell.
+    for (limit, want) in [(0u64, false), (1u64, false), (2u64, true)] {
+        let base = interp_function(0, [interp_block(0, [], interp_ret(0))], [0u32], [], [])
+        let m = b1771_list_module(base)
+        let c = b1943_cons2_const(0u32, 3u32)
+        c.init_fn.budget = r3_budget(limit)
+        m.consts = [c]
+        let batch = const_batch(m, Option<u8>.None, compiler.PtrWidth.B64)
+        assert (try { let _ = const_batch_value(m, mut batch, 0u64, Budget { max_steps: 400 })?; true } catch { Trap { .. } => false, Gap { .. } => false }) == want
+    }
+    // Inline variants, structs and tuples allocate nothing.
+    let flat: Vec<compiler.BirOp> = [
+        interp_u(0, 1u64),
+        compiler.BirOp.MakeEnum { dst: 1, enum_hash: 1u32, variant_idx: 0u32, fields: [] },
+        compiler.BirOp.MakeTuple { dst: 2, ty: 4u32, elems: [1u32, 1u32] },
+    ]
+    let f = interp_function(0, [interp_block(0, flat, interp_ret(2))], [0u32, 3u32, 4u32], [], [])
+    f.function.budget = r3_budget(0u64)
+    let m = b1771_list_module(f)
+    for traced in [false, true] { assert owned_buf_copy_end(m, traced) == "ok" }
 }
