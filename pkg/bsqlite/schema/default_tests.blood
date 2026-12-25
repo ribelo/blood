@@ -199,13 +199,13 @@ test "parse_stored_call accepts ORDER BY in stored defaults, views, and triggers
         assert (try bind_view(bad_view)) is .Err(.Sql { .. })
     }
     let tid = ObjectRef { rowid: 1 }
-    let _ = trigger_header("CREATE TRIGGER tr_ok AFTER INSERT ON t BEGIN SELECT count(ORDER BY 1) OVER (); END", tid, tid)?
+    let _ = trigger_header("CREATE TRIGGER tr_ok AFTER INSERT ON t BEGIN SELECT count(ORDER BY 1) OVER (); END", tid, tid, false)?
     for bad_trig in [
         "CREATE TRIGGER tr_w1 AFTER INSERT ON t WHEN count(1 ORDER BY 1) OVER () BEGIN SELECT 1; END",
         "CREATE TRIGGER tr_w2 AFTER INSERT ON t WHEN count(DISTINCT ORDER BY 1) OVER () BEGIN SELECT 1; END",
         "CREATE TRIGGER tr_b1 AFTER INSERT ON t BEGIN SELECT count(1 ORDER BY 1) OVER (); END",
     ] {
-        assert (try trigger_header(bad_trig, tid, tid)) is .Err(.Sql { .. })
+        assert (try trigger_header(bad_trig, tid, tid, false)) is .Err(.Sql { .. })
     }
     // Direct ss_default_exprs(.DeferUnsupported) also rejects a non-constant stored ORDER BY term.
     let bad_t = write_table("CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT 1)")?.table
@@ -247,11 +247,11 @@ test "parse_stored_call, parse_call, and parse_aggregate enforce call arg and OR
 
     // Triggers (.StoredRead): 127/128 arg boundary hits MAX_CALL_ARGS in both body and WHEN
     // (2,000+ ORDER BY terms are already blocked earlier by trigger_tokens' 960-token cap).
-    assert (try trigger_header("CREATE TRIGGER tr_ok AFTER INSERT ON t BEGIN SELECT my_udf(${a127} ORDER BY 1); END", tid, tid)) is .Ok(_)
-    assert (try trigger_header("CREATE TRIGGER tr_w_ok AFTER INSERT ON t WHEN my_udf(${a127} ORDER BY 1) BEGIN SELECT 1; END", tid, tid)) is .Ok(_)
-    assert (try trigger_header("CREATE TRIGGER tr_a AFTER INSERT ON t BEGIN SELECT my_udf(${a128} ORDER BY 1); END", tid, tid)) is .Err(.ResourceLimit)
-    assert (try trigger_header("CREATE TRIGGER tr_w_a AFTER INSERT ON t WHEN my_udf(${a128} ORDER BY 1) BEGIN SELECT 1; END", tid, tid)) is .Err(.ResourceLimit)
-    assert (try trigger_header("CREATE TRIGGER tr_o AFTER INSERT ON t BEGIN SELECT count(1 ORDER BY ${o2001}); END", tid, tid)) is .Err(.ResourceLimit)
+    assert (try trigger_header("CREATE TRIGGER tr_ok AFTER INSERT ON t BEGIN SELECT my_udf(${a127} ORDER BY 1); END", tid, tid, false)) is .Ok(_)
+    assert (try trigger_header("CREATE TRIGGER tr_w_ok AFTER INSERT ON t WHEN my_udf(${a127} ORDER BY 1) BEGIN SELECT 1; END", tid, tid, false)) is .Ok(_)
+    assert (try trigger_header("CREATE TRIGGER tr_a AFTER INSERT ON t BEGIN SELECT my_udf(${a128} ORDER BY 1); END", tid, tid, false)) is .Err(.ResourceLimit)
+    assert (try trigger_header("CREATE TRIGGER tr_w_a AFTER INSERT ON t WHEN my_udf(${a128} ORDER BY 1) BEGIN SELECT 1; END", tid, tid, false)) is .Err(.ResourceLimit)
+    assert (try trigger_header("CREATE TRIGGER tr_o AFTER INSERT ON t BEGIN SELECT count(1 ORDER BY ${o2001}); END", tid, tid, false)) is .Err(.ResourceLimit)
 
     // Deferred stored defaults (.StoredDefault) and catalog_error admission.
     assert (try write_table_with_key_mode("CREATE TABLE t(x INT DEFAULT (my_udf(${a127})))", default_hash_key(), .DeferUnsupported)) is .Ok(_)

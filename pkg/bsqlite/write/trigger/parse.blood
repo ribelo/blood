@@ -69,7 +69,21 @@ priv fn trigger_when_end(sql: [u8], start: u64) -> u64 fails { Error } {
     }
 }
 
-priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRule fails { Error } {
+/// Parse a WHEN guard at the start of `sql`, returning its root and end offset.
+priv fn trigger_guard_syntax(sql: str, syntax: SyntaxUse) -> (Query, ExprId, u64) fails { Error } {
+    let p = Parser { b: sql, toks: trigger_tokens(sql)?, params: [], pos: 0,
+        syntax, slots: .Some(SlotSource { uses: [], base: .None }) }
+    let q = empty_query()
+    let root = parse_expr(mut p, mut q, 0)?
+    if q.subqueries.len() != 0 { trigger_check_subqueries(q.subqueries.view_of(), 0)? }
+    (move q, root, p.peek().off)
+}
+
+/// CREATE rejects unsupported programs. A `stored` definition instead keeps
+/// their text: SQLite accepted it, so tables it does not fire for stay
+/// writable. `bind_trigger` parses the same text again and fails
+/// `Unsupported` before any write that would fire it.
+priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef, stored: bool) -> TriggerRule fails { Error } {
     let d = Ddl { b: sql, at: 0 }
     d.expect("CREATE")?
     d.expect("TRIGGER")?
@@ -102,13 +116,11 @@ priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRul
     if d.accept("WHEN") {
         let start = d.peek().off
         let end = trigger_when_end(sql, start)?
-        let tail = sql[start..end]
-        let p = Parser { b: tail, toks: trigger_tokens(tail)?, params: [], pos: 0,
-            syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }) }
-        let q = empty_query()
-        let _ = parse_expr(mut p, mut q, 0)?
-        if q.subqueries.len() != 0 { trigger_check_subqueries(q.subqueries.view_of(), 0)? }
-        d.at = start + p.peek().off
+        let tail = ddl_slice(sql, start, end)?
+        d.at = match (try trigger_guard_syntax(tail, .StoredRead)) {
+            .Ok((_, _, stop)) => start + stop,
+            .Err(e) => { if !(stored && e is .Unsupported) { fail e }; end }
+        }
         guard = ddl_slice(sql, start, d.at)?
     }
     d.expect("BEGIN")?
@@ -116,11 +128,11 @@ priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRul
     loop {
         if body.len() >= 128 { fail Error.ResourceLimit }
         let start = d.peek().off
-        if !is_dml(sql, d.peek()) && !d.is_word("SELECT") { fail Error.Sql { at: start } }
+        if !is_dml(sql, d.peek()) && !is_read(sql, d.peek()) { fail Error.Sql { at: start } }
         let extent = sql_extent(sql, start)?
         if extent.end == sql.len || extent.returning is .Some { fail Error.Sql { at: extent.end } }
         let command = ddl_slice(sql, start, extent.end)?
-        check_trigger_command(command)?
+        if (try trigger_syntax(command, .StoredRead)) is .Err(e) && !(stored && e is .Unsupported) { fail e }
         body.push(move command)
         d.at = extent.end + 1
         if d.accept("END") { break }
@@ -132,7 +144,7 @@ priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRul
 
 priv fn parse_trigger(cat: Catalog, rows: [SchemaLine], sql: str) -> TriggerRule fails { Error } {
     let id = new_object(rows)?
-    let rule = trigger_header(sql, id, id)?
+    let rule = trigger_header(sql, id, id, false)?
     rule.target = trigger_target(cat, rule.owner, rule.timing)?
     rule
 }
@@ -179,7 +191,7 @@ priv fn catalog_triggers(cat: Catalog, rows: [Vec<OwnedVal>]) -> Vec<TriggerRule
         if !(rows[i][3] is .Int(0)) { fail Error.Corrupt }
         let sql = text_field(rows[i], 4)?
         if sql.len > 1_048_576 { fail Error.ResourceLimit }
-        let rule = try { trigger_header(sql, entry.id, entry.id)? } catch { e => fail catalog_error(e) }
+        let rule = try { trigger_header(sql, entry.id, entry.id, true)? } catch { e => fail catalog_error(e) }
         if !name_eq(rule.name, text_field(rows[i], 1)?) || !name_eq(rule.owner, text_field(rows[i], 2)?) { fail Error.Corrupt }
         for prior in rules { if name_eq(rule.name, prior.name) { fail Error.Corrupt } }
         rule.target = try { trigger_target(cat, rule.owner, rule.timing)? } catch {
@@ -254,13 +266,73 @@ priv fn raise_syntax(mut p: Parser) -> TriggerSyntax fails { Error } {
     TriggerSyntax { verb: .Raise, arena: q, action: .Some(action) }
 }
 
+/// Parse `SET a = e, (b, c) = (f, g)` into one field and one result per
+/// column. Every right side reads the old row, so a row value is its terms.
+priv fn trigger_assignments(mut p: Parser, mut q: Query, mut fields: Vec<str>) fails { Error } {
+    p.expect("SET")?
+    loop {
+        let count = 1u64
+        if p.punct('(') {
+            let names = ident_list(mut p)?
+            count = names.len()
+            for name in names { fields.push(name.clone()) }
+        } else { fields.push(p.ident()?) }
+        p.expect_punct('=')?
+        if count > 1 {
+            p.expect_punct('(')?
+            if is_read(p.b, p.peek()) { fail Error.Unsupported }
+        }
+        for i in 0..count {
+            if i > 0 { p.expect_punct(',')? }
+            let expr = parse_expr(mut p, mut q, 0)?
+            q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+        }
+        if count > 1 { p.expect_punct(')')? }
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+}
+
+/// Check the `ON CONFLICT` clauses which end a trigger INSERT, so that only a
+/// well-formed upsert is reported as unsupported.
+priv fn trigger_upsert_syntax(sql: str, syntax: SyntaxUse) fails { Error } {
+    let p = Parser { b: sql, toks: trigger_tokens(sql)?, params: [], pos: 0,
+        syntax, slots: .Some(SlotSource { uses: [], base: .None }) }
+    loop {
+        let q = empty_query()
+        p.expect("ON")?
+        p.expect("CONFLICT")?
+        let targeted = p.punct('(')
+        if targeted {
+            p.pos += 1
+            loop {
+                let _ = parse_expr(mut p, mut q, 0)?
+                let _ = p.consume("ASC") || p.consume("DESC")
+                if !p.punct(',') { break }
+                p.pos += 1
+            }
+            p.expect_punct(')')?
+            if p.consume("WHERE") { let _ = parse_expr(mut p, mut q, 0)? }
+        }
+        p.expect("DO")?
+        if !p.consume("NOTHING") {
+            p.expect("UPDATE")?
+            let fields: Vec<str> = []
+            trigger_assignments(mut p, mut q, mut fields)?
+            if p.consume("WHERE") { let _ = parse_expr(mut p, mut q, 0)? }
+        }
+        if !targeted || p.peek().kind == TK_END { break }
+    }
+    end_statement(p)?
+}
+
 /// Trigger DML has its own, narrower grammar (in particular no schema on
 /// the target, DEFAULT VALUES, ORDER/LIMIT, WITH or RETURNING). SELECT and
 /// expression parsing use the ordinary parser in syntax and binding passes.
 priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Error } {
     let p = Parser { b: sql, toks: trigger_tokens(sql)?, params: [], pos: 0,
         syntax, slots: .Some(SlotSource { uses: [], base: .None }) }
-    let select = p.word("SELECT")
+    let select = is_read(sql, p.peek())
     if select {
         for i in 0..p.toks.len() {
             if tok_is(sql, p.toks[i], "RAISE") { return raise_syntax(mut p)? }
@@ -281,35 +353,33 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
     let q = empty_query()
     if verb == .Insert || select {
         if !select && p.punct('(') { fields = ident_list(mut p)? }
-        if !p.word("SELECT") && !p.word("VALUES") { fail Error.Sql { at: p.peek().off } }
+        if !is_read(sql, p.peek()) { fail Error.Sql { at: p.peek().off } }
         let at = p.peek().off
         let sb: [u8] = sql
-        q = read_syntax(sb[at..sb.len], [], .Some(SlotSource { uses: [], base: .None }), syntax)?
+        let conflict: Option<u64> = if select { .None } else { sql_extent(sb, 0)?.conflict }
+        let source = sb[at..conflict ?? sb.len]
+        q = read_syntax(source, [], .Some(SlotSource { uses: [], base: .None }), syntax)?
+        if conflict is .Some(stop) {
+            if ambiguous_join(source) { fail Error.Sql { at: stop } }
+            trigger_upsert_syntax(ddl_slice(sql, stop, sb.len)?, syntax)?
+            fail Error.Unsupported
+        }
         if q.arms.len() > 0 || q.ctes.len() > 0 { fail Error.Unsupported }
         for src in q.sources { if src.sql.len > 0 { fail Error.Unsupported } }
     } else {
         if verb == .Update {
-            p.expect("SET")?
-            loop {
-                fields.push(p.ident()?)
-                p.expect_punct('=')?
-                let expr = parse_expr(mut p, mut q, 0)?
-                q.cols.push(ProjCol { expr, alias: .None, is_star: false })
-                if !p.punct(',') { break }
-                p.pos += 1
-            }
+            trigger_assignments(mut p, mut q, mut fields)?
         }
+        let from = verb == .Update && p.consume("FROM")
+        if from { parse_sources(mut p, mut q)? }
         q.projected = q.exprs.len()
         if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
         end_statement(p)?
+        if from { fail Error.Unsupported }
     }
     if q.subqueries.len() != 0 {
         if verb != .Delete { fail Error.Unsupported }
         trigger_check_subqueries(q.subqueries.view_of(), 0)?
     }
     TriggerSyntax { verb, table, fields, mode, arena: move q }
-}
-
-priv fn check_trigger_command(sql: str) fails { Error } {
-    let _ = trigger_syntax(sql, .StoredRead)?
 }

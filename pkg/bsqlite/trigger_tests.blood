@@ -1632,3 +1632,81 @@ test "trigger, alter and view hash tables stay stamped with the session SipKey" 
         assert outs[2] == "1|5\n2|8\n"
     }
 }
+
+test "stored triggers with unsupported bodies block only the writes that fire them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("trigger-stored")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let cases: Vec<(str, str)> = [
+            ("", "INSERT INTO totals VALUES('k', 1) ON CONFLICT(k) DO UPDATE SET n = n + 1"),
+            ("", "INSERT INTO totals SELECT 'k', NEW.id WHERE 1 ON CONFLICT(k) DO UPDATE SET (n) = (excluded.n) WHERE n < 9"),
+            ("", "INSERT INTO totals VALUES('k', 1) ON CONFLICT DO NOTHING"),
+            ("", "INSERT INTO totals VALUES('k', 1) ON CONFLICT(k) WHERE 1 DO NOTHING ON CONFLICT DO UPDATE SET n = 2"),
+            ("", "UPDATE totals SET n = c.x FROM c WHERE c.y = 2"),
+            ("", "UPDATE totals SET (k, n) = (SELECT 'z', 3)"),
+            ("", "INSERT INTO c WITH w(a) AS (SELECT 8) SELECT a, a FROM w"),
+            ("", "INSERT INTO c VALUES(3, 3); INSERT INTO totals VALUES('k', 1) ON CONFLICT DO NOTHING"),
+            ("WHEN (SELECT count(*) FROM c NATURAL JOIN totals) > 0", "INSERT INTO c VALUES(5, 5)"),
+        ]
+        for i in 0..cases.len() {
+            let path = "$dir/stored-$i.db"
+            let _ = b8_stock(path, "CREATE TABLE t(id INTEGER PRIMARY KEY, b); CREATE TABLE totals(k PRIMARY KEY, n);
+                CREATE TABLE c(x, y); CREATE TABLE other(z); INSERT INTO c VALUES(1, 2); INSERT INTO totals VALUES('k', 1);
+                CREATE TRIGGER g AFTER INSERT ON t ${cases[i].0} BEGIN ${cases[i].1}; END")?
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO other VALUES(2); UPDATE t SET b = 1; DELETE FROM t")?
+            assert (try db.exec("INSERT INTO t VALUES(1, 2)")) is .Err(.Unsupported)
+            assert trig_seq_text(mut db, "SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM c), (SELECT n FROM totals)")? == "0|1|1\n"
+            let _ = db.exec("DROP TRIGGER g; INSERT INTO t VALUES(1, 2)")?
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 1
+        }
+    }
+}
+
+test "trigger UPDATE assigns a row value column by column from the old row" {
+    provide { std.sys.MemFs } {
+        // Results checked against sqlite3 3.54.0.
+        assert write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TABLE c(x, y); INSERT INTO c VALUES(1, 2);
+            CREATE TRIGGER g AFTER INSERT ON t BEGIN
+                UPDATE c SET (x, y) = (y, x + NEW.id);
+                UPDATE c SET (y) = (y * 2), x = x + 5;
+            END;
+            INSERT INTO t VALUES(10); SELECT * FROM c")? == "7\t22\n"
+        for body in ["UPDATE c SET (x, y) = (1)", "UPDATE c SET () = (1)", "UPDATE c SET (x) ="] {
+            assert (try write_test_script("CREATE TRIGGER z AFTER INSERT ON t BEGIN $body; END")) is .Err(.Sql { .. })
+        }
+    }
+}
+
+test "trigger admission defers unsupported syntax but still reports malformed bodies as corrupt" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(i INT)")?
+        for (body, valid) in [
+            ("INSERT INTO t VALUES(1) ON CONFLICT(i) DO UPDATE SET i = i + 1", true),
+            ("INSERT INTO t VALUES(1) ON CONFLICT(i COLLATE NOCASE DESC) DO NOTHING ON CONFLICT DO NOTHING", true),
+            ("UPDATE t SET i = q.i FROM (SELECT 1 AS i) AS q", true),
+            ("INSERT INTO t VALUES(1) ON CONFLICT(i) DO", false),
+            ("INSERT INTO t VALUES(1) ON CONFLICT() DO NOTHING", false),
+            ("INSERT INTO t VALUES(1) ON CONFLICT(i) DO UPDATE SET", false),
+            ("INSERT INTO t VALUES(1) ON CONFLICT DO NOTHING ON CONFLICT DO NOTHING", false),
+            ("INSERT INTO t SELECT i FROM t ON CONFLICT DO NOTHING", false),
+            ("UPDATE t SET i = 1 FROM", false),
+            ("UPDATE t SET i = 1 FROM t WHERE", false),
+        ] {
+            let ddl = "CREATE TRIGGER x AFTER INSERT ON t BEGIN $body; END"
+            let made = try db.exec(ddl)
+            assert if valid { made is .Err(.Unsupported) } else { made is .Err(.Sql { .. }) }
+            let rows: Vec<Vec<OwnedVal>> = [
+                [ss_text("table"), ss_text("t"), ss_text("t"), .Int(2), ss_text("CREATE TABLE t(i INT)")],
+                [ss_text("trigger"), ss_text("x"), ss_text("t"), .Int(0), ss_text(ddl)],
+            ]
+            let admitted = try physical_catalog(db.session.pager, rows.view_of(), [1i64, 3])
+            assert if valid { admitted is .Ok(_) } else { admitted is .Err(.Corrupt) }
+        }
+    }
+}
