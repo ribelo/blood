@@ -1314,7 +1314,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
                 if (core_override) {
                     if (core_sym != XKB_KEY_NoSymbol) {
-                        key_down_sym_repeat(s, core_sym, xkb_keysym_to_utf32(core_sym), is_rep);
+                        key_down_sym_repeat(s, chord_sym(s, kp->detail, core_sym), xkb_keysym_to_utf32(core_sym), is_rep);
                     }
                 } else {
                     key_down_repeat(s, kp->detail, is_rep);

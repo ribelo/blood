@@ -307,6 +307,7 @@ UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
 UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
+UI_LINUX_INTERNAL xkb_keysym_t chord_sym(const LinuxShell *s, uint32_t key, xkb_keysym_t sym);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);

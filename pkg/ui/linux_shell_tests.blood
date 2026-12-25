@@ -2750,6 +2750,7 @@ static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return (uint32_t)sym; }
 static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
 static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ? 13 : 0; }
 static uint64_t mono_ns(void) { return 1uLL; }
+static xkb_keysym_t chord_sym(const LinuxShell *, uint32_t, xkb_keysym_t sym) { return sym; }
 static int g_fs_toggles = 0;
 static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
@@ -4375,6 +4376,140 @@ int main(void) {
         compose_close(&s);
     }
     unlink(path);
+
+    xkb_state_unref(s.xkb_st);
+    xkb_keymap_unref(s.xkb_map);
+    xkb_context_unref(s.xkb_ctx);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Ctrl and Super chords on Cyrillic, Greek and Hebrew layouts name the Latin key, and typing and Latin layouts stay as they are" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+static xcb_generic_event_t *pending;
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
+    xcb_generic_event_t *ev = pending;
+    pending = NULL;
+    return ev;
+}
+
+static LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 }, .x11_has_xkb = true };
+static bool x11;
+
+enum { SHIFT = 1, CTRL = 4, SUPER = 64 }; // as both back ends number them
+// The keys by their US legends.
+enum { K2 = 3, Q = 16, E = 18, Y = 21, I = 23, A = 30, F = 33, SEMI = 39, Z = 44, C = 46, V = 47, COMMA = 51, SLASH = 53 };
+enum { QUIT = -1 };
+
+static HostEvent press(uint32_t code, uint16_t mods, uint32_t group) {
+    if (x11) {
+        static uint32_t now = 1u;
+        xcb_key_press_event_t *ev = calloc(1, sizeof(*ev));
+        assert(ev);
+        *ev = (xcb_key_press_event_t){ .response_type = XCB_KEY_PRESS, .detail = (uint8_t)(code + 8u),
+                                      .state = (uint16_t)(mods | group << 13), .time = now++ };
+        pending = (xcb_generic_event_t *)ev;
+        pump_x11(&s);
+    } else {
+        kbd_mods(&s, NULL, 0, mods, 0, 0, group);
+        s.head = s.tail;
+        kbd_key(&s, NULL, 0, 0, code, WL_KEYBOARD_KEY_STATE_PRESSED);
+    }
+    HostEvent ev = { 0 };
+    if (s.head != s.tail) ev = s.inbox[s.head];
+    assert(s.tail - s.head <= 1u);
+    s.head = s.tail = 0u;
+    return ev;
+}
+
+static void load(const char *layout, const char *variant) {
+    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = layout, .variant = variant };
+    struct xkb_keymap *map = xkb_keymap_new_from_names(s.xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(map);
+    struct xkb_state *st = xkb_state_new(map);
+    assert(st);
+    x11_install_xkb_map(&s, map, st);
+}
+
+typedef struct { const char *layout, *variant; uint32_t group, code; int32_t text, chord; } Row;
+static const Row rows[] = {
+    // One layout with no Latin letters: the key's place on a US keyboard names it.
+    { "ru", "", 0, C, 0x441, 'c' }, { "ru", "", 0, V, 0x43C, 'v' }, { "ru", "", 0, A, 0x444, 'a' },
+    { "ru", "", 0, Z, 0x44F, 'z' }, { "ru", "", 0, Q, 0x439, QUIT },
+    { "ua", "", 0, C, 0x441, 'c' }, { "ua", "", 0, Q, 0x439, QUIT },
+    { "gr", "", 0, C, 0x3C8, 'c' }, { "gr", "", 0, V, 0x3C9, 'v' },
+    { "il", "", 0, C, 0x5D1, 'c' }, { "il", "", 0, V, 0x5D4, 'v' },
+    // Greek and Hebrew type punctuation on Q.
+    { "gr", "", 0, Q, ';', QUIT }, { "il", "", 0, Q, '/', QUIT },
+    // A key that is no US letter stays as it is.
+    { "ru", "", 0, COMMA, 0x431, 0x431 }, { "ru", "", 0, SLASH, '.', '.' }, { "ru", "", 0, K2, '2', '2' },
+    // A Latin layout in the keymap names the key instead, wherever it stands.
+    { "us,ru", ",", 1, C, 0x441, 'c' }, { "us,ru", ",", 1, COMMA, 0x431, ',' }, { "ru,us", ",", 0, C, 0x441, 'c' },
+    { "fr,ru", ",", 1, Q, 0x439, 'a' }, { "fr,ru", ",", 1, A, 0x444, QUIT }, { "fr,ru", ",", 1, K2, '2', '2' },
+    { "de,ru", ",", 1, Y, 0x43D, 'z' }, { "de,ru", ",", 1, Z, 0x44F, 'y' },
+    { "us,ru", "dvorak,", 1, I, 0x448, 'c' }, { "us,gr", "dvorak,", 1, Q, ';', ';' }, { "gr,ru,us", ",,", 1, Q, 0x439, QUIT },
+    // Latin layouts keep every key.
+    { "us", "", 0, C, 'c', 'c' }, { "pl", "", 0, Q, 'q', QUIT }, { "us,ru", ",", 0, Q, 'q', QUIT },
+    { "de", "", 0, Y, 'z', 'z' }, { "de", "", 0, SEMI, 0xF6, 0xF6 }, { "de,us", ",", 0, SEMI, 0xF6, 0xF6 },
+    { "fr", "", 0, Q, 'a', 'a' }, { "fr", "", 0, A, 'q', QUIT }, { "fr", "", 0, K2, 0xE9, 0xE9 },
+    { "us", "dvorak", 0, Q, '\'', '\'' }, { "us", "dvorak", 0, I, 'c', 'c' }, { "tr", "f", 0, E, 0x11F, 0x11F },
+};
+
+static void chord(uint32_t code, uint16_t mods, uint32_t group, uint32_t want_mods, int32_t want) {
+    HostEvent ev = press(code, mods, group);
+    if (want == QUIT) assert(ev.kind == EV_QUIT);
+    else assert(ev.kind == EV_KEY && ev.a == want && ev.mods == want_mods);
+}
+
+static void check(void) {
+    for (size_t i = 0u; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const Row *r = &rows[i];
+        load(r->layout, r->variant);
+        HostEvent ev = press(r->code, 0u, r->group);
+        assert(ev.kind == EV_TEXT && ev.b == r->text && ev.mods == 0u);
+        chord(r->code, CTRL, r->group, MOD_PRIMARY, r->chord);
+        if (r->chord != QUIT) chord(r->code, SUPER, r->group, MOD_SUPER, r->chord);
+    }
+    static const char *const single[] = { "us", "ru", "ua", "gr", "il" };
+    for (size_t i = 0u; i < sizeof(single) / sizeof(single[0]); i++) {
+        load(single[i], "");
+        chord(Z, CTRL | SHIFT, 0u, MOD_PRIMARY | MOD_SHIFT, 'z');
+        chord(Q, CTRL | SHIFT, 0u, 0u, QUIT);
+        // The shell takes the full screen chord: no event comes out.
+        assert(press(F, CTRL | SUPER, 0u).kind == 0u);
+    }
+}
+
+int main(void) {
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s.xkb_ctx);
+    xkb_context_set_log_level(s.xkb_ctx, XKB_LOG_LEVEL_CRITICAL);
+    check();
+    x11 = true;
+    check();
+
+    // Xwayland can keep the rules names at us while the core map is Cyrillic.
+    load("us", "");
+    xcb_keysym_t core[2] = { XKB_KEY_Cyrillic_es, XKB_KEY_Cyrillic_ES };
+    s.x11_syms = core;
+    s.x11_syms_per_kc = 2u;
+    s.x11_min_kc = s.x11_max_kc = C + 8u;
+    HostEvent ev = press(C, 0u, 0u);
+    assert(ev.kind == EV_TEXT && ev.b == 0x441);
+    chord(C, CTRL, 0u, MOD_PRIMARY, 'c');
+    // One key remapped to an accented letter keeps it.
+    core[0] = XKB_KEY_eacute;
+    core[1] = XKB_KEY_Eacute;
+    chord(C, CTRL, 0u, MOD_PRIMARY, 0xE9);
 
     xkb_state_unref(s.xkb_st);
     xkb_keymap_unref(s.xkb_map);

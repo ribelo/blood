@@ -584,6 +584,49 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
     return m;
 }
 
+static bool ascii_letter(uint32_t ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); }
+
+// The keysym a key gives with no modifier in one layout of the keymap, or none.
+static xkb_keysym_t layout_base_sym(struct xkb_keymap *map, xkb_keycode_t key, xkb_layout_index_t lay) {
+    const xkb_keysym_t *syms = NULL;
+    return xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1 && syms ? syms[0] : XKB_KEY_NoSymbol;
+}
+
+static bool layout_is_latin(struct xkb_keymap *map, xkb_layout_index_t lay) {
+    xkb_keycode_t hi = xkb_keymap_max_keycode(map);
+    for (xkb_keycode_t kc = xkb_keymap_min_keycode(map); kc <= hi; kc++) {
+        if (layout_base_sym(map, kc, lay) == XKB_KEY_a) return true;
+    }
+    return false;
+}
+
+// The keysym a Ctrl or Super chord names. A layout with no Latin letters (Cyrillic, Greek, Hebrew)
+// borrows them from the keymap's first Latin layout, else from the key's place on a US keyboard, so
+// Ctrl+C is the same key as before the switch. Latin layouts and plain typing keep `sym`.
+UI_LINUX_INTERNAL xkb_keysym_t chord_sym(const LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+    if (!s->xkb_st || !s->xkb_map || (xkb_mods(s->xkb_st) & (MOD_PRIMARY | MOD_SUPER)) == 0u) return sym;
+    uint32_t ch = xkb_keysym_to_utf32(sym);
+    if (ascii_letter(ch) || named_key_code(sym) != 0) return sym;
+    bool ascii = ch >= 0x20u && ch <= 0x7Eu;
+    // Xwayland can leave the rules names at `us` while the core map is Cyrillic: a Greek, Cyrillic or
+    // later script's letter then came from outside this keymap.
+    bool foreign = ch >= 0x370u && ch < 0x1E00u;
+    if (!foreign && layout_is_latin(s->xkb_map, xkb_state_serialize_layout(s->xkb_st, XKB_STATE_LAYOUT_EFFECTIVE))) return sym;
+    xkb_layout_index_t layouts = xkb_keymap_num_layouts(s->xkb_map);
+    for (xkb_layout_index_t lay = 0u; lay < layouts; lay++) {
+        if (!layout_is_latin(s->xkb_map, lay)) continue;
+        xkb_keysym_t base = layout_base_sym(s->xkb_map, key, lay);
+        // Greek and Hebrew put punctuation on some letter keys; other ASCII keys stay as they are.
+        return ascii_letter(base) || (!ascii && base >= 0x20u && base <= 0x7Eu) ? base : sym;
+    }
+    static const char rows[3][11] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
+    static const uint32_t first[3] = { 24u, 38u, 52u }; // xkb keycodes of Q, A and Z: evdev plus 8
+    for (size_t r = 0u; r < 3u; r++) {
+        if (key >= first[r] && key - first[r] < strlen(rows[r])) return (xkb_keysym_t)rows[r][key - first[r]];
+    }
+    return sym;
+}
+
 static uint64_t toggle_fullscreen(LinuxShell *s);
 static void push_text(LinuxShell *s, uint32_t ch, uint32_t mods, uint64_t ts);
 
@@ -686,7 +729,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_sym_repeat(s, chord_sym(s, key, sym), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
