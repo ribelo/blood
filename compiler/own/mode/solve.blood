@@ -215,6 +215,14 @@ priv fn mode_owned_result(own: TypeOwn) -> ValMode {
     if own.holds_ref && lent_ok { ValMode.Lent } else if !lent_ok { ValMode.Own } else { ValMode.Static }
 }
 
+/// Mode of a value copied, or read by value out of an owned place. A copy of only borrows owns
+/// nothing and stays `.Lent`, as if freshly built, so it joins other lent writes of one slot; its
+/// loans travel in `flow` whatever its mode. Any other copy is `.Own`.
+@inline
+priv fn mode_copied_result(own: TypeOwn) -> ValMode {
+    if mode_owned_result(own) is .Lent { .Lent } else { .Own }
+}
+
 priv struct ModeDemandScan {
     priv temp_val_id: Vec<ValId>
     priv local_val_id: Vec<Option<ValId>>
@@ -628,10 +636,10 @@ priv fn mode_propagate_ops(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Calle
                 let pi = blood.Ordinal.index(pid)
                 let ti = blood.Ordinal.index(dst)
                 let rel = state.releases[ui]
+                let own = domains.type_own[blood.Ordinal.index(g.places.rows[pi].ty)]
                 let value: ValMode = if rel == blood.Release.Read { .Lent }
-                    else if rel == blood.Release.Copy && (u.how == blood.cfg.Use.Copy || (g.places.rows[pi].steps.len() > 0 && mode_const_element(g, scan.const_temps, pid)) || use_cell_copy[ui] || state.retained[ti]) { ValMode.Own }
+                    else if rel == blood.Release.Copy && (u.how == blood.cfg.Use.Copy || (g.places.rows[pi].steps.len() > 0 && mode_const_element(g, scan.const_temps, pid)) || use_cell_copy[ui] || state.retained[ti]) { mode_copied_result(own) }
                     else {
-                        let own = domains.type_own[blood.Ordinal.index(g.places.rows[pi].ty)]
                         let pm = mode_place_mode(g, pid, state.local_mode, state.temp_mode)
                         if (own_is_bits(own) && !own.linear) && !own.holds_ref {
                             if rel == blood.Release.Take && u.how is .Value && pm is .Conflict {
@@ -639,6 +647,8 @@ priv fn mode_propagate_ops(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Calle
                             } else {
                                 .Static
                             }
+                        } else if pm is .Own {
+                            mode_copied_result(own)
                         } else {
                             pm
                         }

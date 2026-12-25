@@ -1176,6 +1176,256 @@ fn empty_view_array(c: bool, cond: bool, i: u64) -> u64 {
     assert bstate.local_mode[1] is .Lent
 }
 
+/// Declarations shared by the view-copy probes: bits-only wrappers of a `view`, and an owner of one.
+priv const MT_VIEW_COPY_DECLS: str = """
+namespace p
+enum Opt { None, Some { v: view str } }
+enum Res { Ok { v: view str }, Err { e: u64 } }
+struct H { w: view str }
+enum OptH { None, Some { h: H } }
+struct Mixed { owned: str, w: view str, o: Opt }
+struct Wide { a: [u64; 4], w: view str }
+struct Pt { x: u64 }
+fn eat(move s: str) {}
+fn text(s: str) -> u64 { 1 }
+"""
+
+/// Verdict of every function `names` lists, one `name=verdict` a line.
+priv fn mt_view_copy_verdicts(src: str, names: Vec<str>) -> str {
+    let full = "${MT_VIEW_COPY_DECLS}${src}"
+    let out = ""
+    for i in 0..names.len() {
+        let row = "${names[i]}=${mt_probe_verdict(full, ".${names[i]}")}"
+        out = if i == 0 { row } else { "${out}\n${row}" }
+    }
+    out
+}
+
+test "mode_propagate_ops: a copied view wrapper joins other lent writes of its slot" {
+    let src = """
+fn opt(s: str) -> u64 {
+    let h: Opt = .Some { v: s }
+    let g: Opt = .None
+    g = h.clone()
+    if g is .Some { v } { text(v) } else { 0 }
+}
+fn result(s: str) -> u64 {
+    let h: Res = .Ok { v: s }
+    let g: Res = .Err { e: 9 }
+    g = h.clone()
+    match g { .Ok { v } => text(v), .Err { e } => e }
+}
+fn nested(s: str) -> u64 {
+    let h: OptH = .Some { h: H { w: s } }
+    let g: OptH = .None
+    g = h.clone()
+    if g is .Some { h: x } { text(x.w) } else { 0 }
+}
+fn mut_param(a: H, mut b: H) { b = a.clone() }
+fn moved(s: str) -> u64 {
+    let h = H { w: s }
+    let g = H { w: "z" }
+    let t = h.clone()
+    g = move t
+    text(g.w)
+}
+fn best(xs: Vec<H>) -> u64 {
+    let best = H { w: "" }
+    for i in 0..xs.len() {
+        let cur = xs[i]
+        if text(cur.w) > text(best.w) { best = cur.clone() }
+    }
+    text(best.w)
+}
+fn join(s: str, c: bool) -> u64 {
+    let h = H { w: s }
+    let k = H { w: "z" }
+    let g = if c { h.clone() } else { k }
+    text(g.w)
+}
+fn source_rewritten(s: str) -> u64 {
+    let h = H { w: s }
+    let g = H { w: "z" }
+    g = h.clone()
+    h = H { w: "y" }
+    text(g.w) + text(h.w)
+}
+"""
+    let names: Vec<str> = [
+        "opt",
+        "result",
+        "nested",
+        "mut_param",
+        "moved",
+        "best",
+        "join",
+        "source_rewritten",
+    ]
+    assert mt_view_copy_verdicts(src, names) == """
+opt=accepted
+result=accepted
+nested=accepted
+mut_param=accepted
+moved=accepted
+best=accepted
+join=accepted
+source_rewritten=accepted
+"""
+}
+
+test "mode_propagate_ops: a view wrapper read out of an owner is lent like a copy" {
+    let src = """
+fn field(s: str) -> u64 {
+    let m = Mixed { owned: "own".clone(), w: s, o: .Some { v: s } }
+    let g: Opt = .None
+    g = m.o
+    if g is .Some { v } { text(v) } else { 0 }
+}
+fn field_then_copy(s: str) -> u64 {
+    let m = Mixed { owned: "own".clone(), w: s, o: .Some { v: s } }
+    let h: Opt = .Some { v: s }
+    let g = m.o
+    g = h.clone()
+    if g is .Some { v } { text(v) } else { 0 }
+}
+fn owner_beside_view(s: str) -> u64 {
+    let h = Mixed { owned: "own".clone(), w: s, o: .None }
+    let g = Mixed { owned: "x".clone(), w: "y", o: .None }
+    g = h.clone()
+    text(g.owned) + text(g.w)
+}
+fn plain_bits(a: Pt, b: Pt, c: bool) -> Pt { if c { a } else { b.clone() } }
+"""
+    let names: Vec<str> = [
+        "field",
+        "field_then_copy",
+        "owner_beside_view",
+        "plain_bits",
+    ]
+    assert mt_view_copy_verdicts(src, names) == """
+field=accepted
+field_then_copy=accepted
+owner_beside_view=accepted
+plain_bits=accepted
+"""
+}
+
+test "mode_propagate_ops: a copied view wrapper still holds the loans of its source" {
+    let src = """
+fn ret_local() -> H {
+    let s = "abc".clone()
+    let h = H { w: s }
+    let g = H { w: "" }
+    g = h.clone()
+    g
+}
+fn ret_moved() -> H {
+    let s = "abc".clone()
+    let h = H { w: s }
+    let g = H { w: "" }
+    let t = h.clone()
+    g = move t
+    g
+}
+fn inner_scope() -> u64 {
+    let g: Opt = .None
+    if true {
+        let s = "abc".clone()
+        let h: Opt = .Some { v: s }
+        g = h.clone()
+    }
+    if g is .Some { v } { text(v) } else { 0 }
+}
+fn loop_scope() -> u64 {
+    let best = H { w: "" }
+    for i in 0..3 {
+        let s = "abc".clone()
+        let cur = H { w: s }
+        best = cur.clone()
+    }
+    text(best.w)
+}
+fn mut_escape(mut out: H) {
+    let s = "abc".clone()
+    let h = H { w: s }
+    out = h.clone()
+}
+fn vec_mutated() -> u64 {
+    let v: Vec<str> = ["abc".clone()]
+    let h = H { w: v[0] }
+    let g = H { w: "" }
+    g = h.clone()
+    v.push("d".clone())
+    text(g.w)
+}
+fn reassigned() -> u64 {
+    let s = "abc".clone()
+    let h = H { w: s }
+    let g = H { w: "" }
+    g = h.clone()
+    s = "other".clone()
+    text(g.w)
+}
+fn source_moved() -> u64 {
+    let s = "abc".clone()
+    let h = H { w: s }
+    let g = H { w: "" }
+    g = h.clone()
+    eat(move s)
+    text(g.w)
+}
+fn inline_storage(s: str) -> u64 {
+    let h = Wide { a: [1, 2, 3, 4], w: s }
+    let z: [u64] = []
+    if true {
+        let t = h.clone()
+        z = t.a[0..2]
+    }
+    z[0]
+}
+fn owner_beside_view() -> Mixed {
+    let s = "abc".clone()
+    let h = Mixed { owned: "own".clone(), w: s, o: .None }
+    let g = Mixed { owned: "x".clone(), w: "y", o: .None }
+    g = h.clone()
+    g
+}
+fn owner_field() -> Opt {
+    let s = "abc".clone()
+    let m = Mixed { owned: "own".clone(), w: "", o: .Some { v: s } }
+    let g: Opt = .None
+    g = m.o
+    g
+}
+"""
+    let names: Vec<str> = [
+        "ret_local",
+        "ret_moved",
+        "inner_scope",
+        "loop_scope",
+        "mut_escape",
+        "vec_mutated",
+        "reassigned",
+        "source_moved",
+        "inline_storage",
+        "owner_beside_view",
+        "owner_field",
+    ]
+    assert mt_view_copy_verdicts(src, names) == """
+ret_local=view_escapes
+ret_moved=view_escapes
+inner_scope=view_escapes
+loop_scope=view_escapes
+mut_escape=view_escapes
+vec_mutated=live_view
+reassigned=live_view
+source_moved=live_view
+inline_storage=view_escapes
+owner_beside_view=view_escapes
+owner_field=view_escapes
+"""
+}
+
 test "mode_propagate_ops: plain-bits Op.Read preserves Conflict only on Value Take" {
     let g = blood.cfg.Cfg {
         entry: blood.Ordinal.of(0),
