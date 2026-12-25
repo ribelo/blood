@@ -557,6 +557,55 @@ test "VList.resize clamps scroll offset when shrinking a later row pulls total i
     assert vl.offset() == 0 && vl.shown().first == 0
     assert !vl.scroll_by(0.0)
 }
+
+test "VList.prepend into a list shorter than its viewport keeps offset 0 and the new row visible" {
+    let vl = ui.VList.from(20, 16, [ui.engine.units(20.0)], [false], 200.0, 0.0)
+    assert vl.offset() == 0
+    assert vl.prepend(20.0, true)
+    assert vl.offset() == 0 && vl.anchor == ui.Anchor { row: 0, within: 0 }
+    let at = vl.shown()
+    assert at.first == 0 && at.end == 2 && at.anchor == 0 && at.top == 0.0
+    assert at.sticky is Option.Some(s) && s.row == 0 && s.y == 0.0
+
+    // Filling the viewport exactly still leaves nothing to scroll.
+    for _ in 0..8u64 {
+        assert vl.prepend(20.0, false)
+        assert vl.offset() == 0 && vl.shown().first == 0
+    }
+    assert vl.rows.total() == ui.engine.units(200.0)
+
+    // From a full viewport on, the anchored row stays put and new rows land above the top.
+    assert vl.prepend(20.0, false)
+    assert vl.anchor == ui.Anchor { row: 1, within: 0 } && vl.offset() == ui.engine.units(20.0)
+
+    // An empty list has no anchor row to move.
+    let empty = ui.VList.from(4, 4, [], [], 200.0, 0.0)
+    assert empty.prepend(20.0, false) && empty.offset() == 0 && empty.shown().end == 1
+}
+
+test "VList.prepend that grows a short list past its viewport scrolls only as far as the content allows" {
+    let vl = ui.VList.from(4, 2, [ui.engine.units(190.0)], [false], 200.0, 0.0)
+    assert vl.prepend(20.0, false)
+    assert vl.offset() == ui.engine.units(10.0)
+    assert vl.anchor == ui.Anchor { row: 0, within: ui.engine.units(10.0) }
+}
+
+test "VList.prepend keeps the anchored row of a tall list in place at the top, middle and bottom" {
+    let row_h = ui.engine.units(20.0)
+    let hs: Vec<i64> = [row_h for _ in 0..50u64]
+    let heads: Vec<bool> = [false for _ in 0..50u64]
+    for start in [0i64, row_h * 10 + 320, row_h * 40] {
+        let vl = ui.VList.from(60, 10, hs, heads, 200.0, 0.0)
+        let _ = vl.scroll_to(start)
+        let was = vl.anchor
+        for k: u64 in 1..=10 {
+            assert vl.prepend(30.0, false)
+            assert vl.anchor == ui.Anchor { row: was.row + k, within: was.within }
+            assert vl.offset() == start + ui.engine.units(30.0) * k.to_i64()
+        }
+        assert !vl.prepend(30.0, false)
+    }
+}
 test "multiline View.text with explicit newlines sizes to widest line and full height even when width fits" {
     let v = ui.View.new<Msg>(16, 400.0, 200.0)
     v.col("root", ui.Box {}, |mut v| {
