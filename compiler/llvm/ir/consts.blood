@@ -33,7 +33,7 @@ pub const BAKE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 /// every body up to 120 ops lifted 89% of the program over that model.
 pub const INLINE_LINE: u64 = 28;
 
-/// The immutable bytes every `str` literal and evaluated const string shares.
+/// The immutable bytes every `str` literal, evaluated const string, and constant byte array shares.
 pub struct StaticStrings {
     texts: Vec<str>
     syms: Vec<str>
@@ -42,10 +42,40 @@ pub struct StaticStrings {
     /// unindexed and `lookup` scans the unindexed tail; the first `intern` miss backfills the
     /// existing prefix first-wins so subsequent lookups run in `O(1)`.
     rows: TableIndex = TableIndex.new()
+    byte_arrays: Vec<Vec<u8>> = Vec.new()
+    byte_syms: Vec<str> = Vec.new()
 }
 
 pub fn static_strings() -> StaticStrings {
-    StaticStrings { texts: Vec.new(), syms: Vec.new(), rows: TableIndex.new() }
+    StaticStrings { texts: Vec.new(), syms: Vec.new(), rows: TableIndex.new(), byte_arrays: Vec.new(), byte_syms: Vec.new() }
+}
+
+priv fn bytes_vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Interns raw bytes for a constant `[u8; N]` array literal, returning its symbol.
+pub fn intern_bytes(mut s: StaticStrings, move bytes: Vec<u8>) -> str {
+    for i in 0..s.byte_arrays.len() {
+        if bytes_vec_eq(s.byte_arrays[i], bytes) { return s.byte_syms[i].clone() }
+    }
+    let at = s.byte_arrays.len()
+    let sym = "@.qbytes_$at"
+    s.byte_arrays.push(move bytes)
+    s.byte_syms.push(sym.clone())
+    sym
+}
+
+/// Looks up the symbol previously interned for `bytes` by [[intern_bytes]].
+pub fn bytes_row_sym(s: StaticStrings, bytes: Vec<u8>) -> Option<str> {
+    for i in 0..s.byte_arrays.len() {
+        if bytes_vec_eq(s.byte_arrays[i], bytes) { return Option.Some(s.byte_syms[i].clone()) }
+    }
+    Option.None
 }
 
 /// Shared row lookup for `StaticStrings`: probes `rows`, scanning the unindexed

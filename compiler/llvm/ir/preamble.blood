@@ -637,16 +637,51 @@ pub fn cstr_row(sym: str, text: str) -> EmitRow {
     EmitRow { kind: RowKind.Named, key: sym.clone(), text: line, local: true }
 }
 
-/// The unit's static strings, one private global each, in text order.
+/// A private constant byte-array global `sym` holding `bytes` verbatim (no trailing NUL).
+pub fn bytes_row(sym: str, bytes: Vec<u8>) -> EmitRow {
+    let n = bytes.len()
+    let all_zero = for i in 0..n {
+        if bytes[i] != 0u8 { break false }
+    } else { true }
+    let line = str_cap_seed(sym.len() + (if all_zero { 64u64 } else { n * 2u64 + 64u64 }), sym)
+    line.push(" = private unnamed_addr constant [")
+    line.push_u64(n)
+    if all_zero {
+        line.push(" x i8] zeroinitializer, align 1\n")
+    } else {
+        line.push(" x i8] c\"")
+        for i in 0..n {
+            let b = bytes[i]
+            if b >= ' ' && b <= '~' && b != '"' && b != '\\' {
+                line.push_byte(b)
+            } else {
+                line.push("\\")
+                push_hex_nibble_upper(mut line, b >> 4)
+                push_hex_nibble_upper(mut line, b & 15)
+            }
+        }
+        line.push("\", align 1\n")
+    }
+    EmitRow { kind: RowKind.Named, key: sym.clone(), text: line, local: true }
+}
+
+/// The unit's static strings (in text order) and constant byte arrays, one private global each.
 pub fn push_string_globals(mut rows: Vec<EmitRow>, strings: StaticStrings) {
     let n = strings.texts.len()
-    if n == 0 { return }
-    if n == 1 { rows.push(cstr_row(strings.syms[0], strings.texts[0])); return }
-    let order: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n { order.push(i) }
-    order.sort_by(|a: u64, b: u64| -> Ordering { strings.texts[a].cmp(strings.texts[b]) })
-    rows.reserve(n)
-    for idx in order { rows.push(cstr_row(strings.syms[idx], strings.texts[idx])) }
+    if n == 1 {
+        rows.push(cstr_row(strings.syms[0], strings.texts[0]))
+    } else if n > 1 {
+        let order: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { order.push(i) }
+        order.sort_by(|a: u64, b: u64| -> Ordering { strings.texts[a].cmp(strings.texts[b]) })
+        rows.reserve(n)
+        for idx in order { rows.push(cstr_row(strings.syms[idx], strings.texts[idx])) }
+    }
+    let nb = strings.byte_arrays.len()
+    if nb > 0 {
+        rows.reserve(nb)
+        for i in 0..nb { rows.push(bytes_row(strings.byte_syms[i], strings.byte_arrays[i])) }
+    }
 }
 
 /// Whether `b` stays verbatim inside an LLVM IR quoted string or `c"…"` body:

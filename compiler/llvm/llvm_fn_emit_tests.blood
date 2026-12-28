@@ -4246,3 +4246,60 @@ test "tre: Interrupt terminator declines unsigned checked-add TRE" {
     assert std.text.count(ir_int, "  br label %bb_0\n") == 1u64
     assert std.text.count(ir_int, "call fastcc i64 ${sym_int}(") == 1u64
 }
+
+priv fn const_byte_array_unit_ir(len: u32, all_zero: bool) -> str fails { BodyGap, std.Malformed } {
+    let w = three_fn_wire(1, false)
+    let u8_ty = 1u32
+    let arr_ty = push_indexed(mut w.module.types, BirTypeNode.Array { elem: u8_ty, len })
+    let n = len.to_u64()
+    let regs: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let insts: Vec<BirInst> = Vec.with_capacity(n + 1u64)
+    let elems: Vec<u32> = Vec.with_capacity(n)
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let empty_own = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let reg_rc: Vec<RcFlags> = Vec.with_capacity(n + 1u64)
+    let inst_owns: Vec<InstOwnership> = Vec.with_capacity(n + 1u64)
+    for i in 0..n {
+        let r = i.to_u32()
+        let b: u64 = if all_zero { 0u64 } else { (i * 37u64 + 129u64) & 255u64 }
+        regs.push(u8_ty)
+        reg_rc.push(no_rc)
+        insts.push(quiet_inst(BirOp.Const { dst: r, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits: b } }))
+        inst_owns.push(empty_own.clone())
+        elems.push(r)
+    }
+    let dst = len
+    regs.push(arr_ty)
+    reg_rc.push(no_rc)
+    insts.push(quiet_inst(BirOp.MakeTuple { dst, ty: arr_ty, elems }))
+    inst_owns.push(empty_own)
+    let blk = labeled_bir_block(0, "entry", insts, return_bir_term(dst))
+    let f = w.module.functions[2].function.clone()
+    f.return_type = arr_ty
+    f.reg_types = regs
+    f.blocks = [blk]
+    f.counted = Option.Some(FnOwnership {
+        slots: [], regs: reg_rc,
+        blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: inst_owns }],
+    })
+    w.module.functions[2].function = f
+    emit_fn_unit(fixture_unit_input(w, 2, StepCount.Off, false)?)?
+}
+
+test "constant byte arrays of at least 16 bytes lower to rodata globals and memcpy" {
+    let ir_raw = const_byte_array_unit_ir(32u32, false)?
+    assert ir_raw.contains(" = private unnamed_addr constant [32 x i8] c\"\\81\\A6\\CB")
+    assert ir_raw.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 1 %__sret, ptr nonnull align 1 @.qbytes_2_0, i64 32, i1 false)")
+        || ir_raw.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 1 %areg_32, ptr nonnull align 1 @.qbytes_2_0, i64 32, i1 false)")
+    assert !ir_raw.contains("%mtf_")
+    assert !ir_raw.contains("store i8 ")
+
+    let ir_zero = const_byte_array_unit_ir(32u32, true)?
+    assert ir_zero.contains(" = private unnamed_addr constant [32 x i8] zeroinitializer, align 1\n")
+    assert ir_zero.contains("@.qbytes_2_0, i64 32, i1 false)")
+    assert !ir_zero.contains("%mtf_")
+
+    let ir_small = const_byte_array_unit_ir(8u32, false)?
+    assert !ir_small.contains("@.qbytes_")
+    assert ir_small.contains("%mtf_")
+}

@@ -1590,6 +1590,28 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
     }
 }
 
+priv fn maybe_push_const_byte_array(
+    mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule,
+    dst: u32, elems: Vec<u32>,
+) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if !is_const_byte_array_ty(m, dty, elems.len()) { return false }
+    let bytes: Vec<u8> = Vec.with_capacity(elems.len())
+    for k in 0..elems.len() {
+        let r = elems[k]
+        if reg_is_dest_field(fe, r, dst, k) { return false }
+        let ru = r.to_u64()
+        if ru >= fe.frame.consts.len() { return false }
+        match fe.frame.consts[ru] {
+            Option.Some(BirLiteral.Scalar { scalar: BirScalar.U8, bits }) => bytes.push(bits.to_u8())
+            _ => return false
+        }
+    }
+    let Option.Some(sym) = bytes_row_sym(c.strings, bytes) else { return false }
+    push_memcpy(mut out, fe, reg_cell(fe, dst), 1u64, sym, 1u64, elems.len())
+    true
+}
+
 pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
     let ctx = PlaceCtx { c, m }
     match op {
@@ -1601,7 +1623,8 @@ pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         BirOp.SwapPlaces { a, b } => push_swap_places(mut out, mut fe, ctx, mut memo, a, b)?
         BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
         .MakeTuple { dst, elems, .. } =>
-            if !maybe_push_vec_cast_array(mut out, mut fe, c, m, mut memo, dst, elems) {
+            if !maybe_push_const_byte_array(mut out, fe, c, m, dst, elems)
+                && !maybe_push_vec_cast_array(mut out, mut fe, c, m, mut memo, dst, elems) {
                 push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
             }
         BirOp.MakeStruct { dst, struct_hash: _, fields } => push_make_struct(mut out, mut fe, ctx, mut memo, dst, fields)?

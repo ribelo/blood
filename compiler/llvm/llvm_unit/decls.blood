@@ -68,9 +68,56 @@ priv fn add_const_ref(mut refs: UnitRefs, m: BirModule, memo: EmitMemo, def: u32
     }
 }
 
+/// Minimum element count for promoting a constant `[u8; N]` `MakeTuple` into a `.rodata` global.
+pub const CONST_BYTE_ARRAY_MIN_LEN: u64 = 16u64
+
+priv fn is_const_byte_array_ty(m: BirModule, dty: u32, elem_count: u64) -> bool {
+    if elem_count < CONST_BYTE_ARRAY_MIN_LEN || dty.to_u64() >= m.types.len() { return false }
+    let BirTypeNode.Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if len.to_u64() != elem_count || elem.to_u64() >= m.types.len() { return false }
+    m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U8 }
+}
+
+priv fn scan_const_byte_arrays(m: BirModule, f: BirFunction, ops: Vec<BirOp>, mut strings: StaticStrings) {
+    let any = for oi in 0..ops.len() {
+        if ops[oi] is BirOp.MakeTuple { dst, elems, .. }
+            && dst.to_u64() < f.reg_types.len()
+            && is_const_byte_array_ty(m, f.reg_types[dst.to_u64()], elems.len()) {
+            break true
+        }
+    } else { false }
+    if !any { return }
+    let nr = f.reg_types.len()
+    let has_u8 = Vec.filled<bool>(nr, false)
+    let val_u8 = Vec.filled<u8>(nr, 0u8)
+    for oi in 0..ops.len() {
+        if ops[oi] is BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits } } {
+            let idx = dst.to_u64()
+            if idx < nr {
+                has_u8[idx] = true
+                val_u8[idx] = bits.to_u8()
+            }
+        }
+    }
+    for oi in 0..ops.len() {
+        if ops[oi] is BirOp.MakeTuple { dst, elems, .. }
+            && dst.to_u64() < nr
+            && is_const_byte_array_ty(m, f.reg_types[dst.to_u64()], elems.len()) {
+            let bytes: Vec<u8> = Vec.with_capacity(elems.len())
+            let ok = for r in elems {
+                let ru = r.to_u64()
+                if ru >= nr || !has_u8[ru] { break false }
+                bytes.push(val_u8[ru])
+            } else { true }
+            if ok { let _ = intern_bytes(mut strings, move bytes) }
+        }
+    }
+}
+
 pub fn scan_unit_ops(m: BirModule, mut memo: EmitMemo, f: BirFunction, ops: Vec<BirOp>, mut strings: StaticStrings, mut refs: UnitRefs) fails { BodyGap } {
     push_fn_types(f, mut refs.tys)
     push_fn_fail_types(f, mut refs.tys)
+    scan_const_byte_arrays(m, f, ops, mut strings)
     for oi in 0..ops.len() {
         match ops[oi] {
             BirOp.StrConst { value, .. } => { intern(mut strings, value); () }
