@@ -123,7 +123,7 @@ priv fn sib_intern_origin(
     let idx = scan.origins.len()
     scan.origins.push(SliceOrigin {
         slice_slot: 0, buf_root: root, root_kind: .Exclusive,
-        fields: move fields, elem_ty, access: .ReadOnly, slice_pos: 0, store_pos: 0,
+        fields: move fields, elem_ty, access: .ReadOnly,
     })
     scan.written.push(false)
     .Some(idx)

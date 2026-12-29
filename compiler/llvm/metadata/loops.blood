@@ -770,7 +770,7 @@ priv enum SliceOrigin.RootKind {
 @derive(Copy, Eq)
 priv enum LoopBufAccess { ReadOnly, Writable }
 
-/// Validated `BufSlice` initializer feeding one local `Slice` slot before a loop.
+/// Validated slice parameter or local buffer view. Only local views have initializer steps.
 priv struct SliceOrigin {
     priv slice_slot: u32,
     priv buf_root: u32,
@@ -778,8 +778,7 @@ priv struct SliceOrigin {
     priv fields: Vec<u64>,
     priv elem_ty: u32,
     priv access: LoopBufAccess,
-    priv slice_pos: u64,
-    priv store_pos: u64,
+    priv init: Option<(u64, u64)> = .None,
 }
 
 /// Contiguous flat-instruction span for one block in a [[SliceChain]] (at most
@@ -831,6 +830,7 @@ priv struct SliceNoaliasEnv {
     priv plain_locals: buf<bool>,
     priv plain_params: buf<bool>,
     priv param_of: buf<u64>,
+    priv has_mut_slice_param: bool,
 }
 
 /// Charges `cost` against the per-function disjoint-slice scan budget (`COUNTER_MAX_BODY_SCAN`).
@@ -1053,6 +1053,10 @@ priv fn slice_origins_disjoint(a: SliceOrigin, b: SliceOrigin, frame: ValueFrame
         } else { false }
     }
     if !(a.root_kind is .Exclusive) && !(b.root_kind is .Exclusive) { return false }
+    // Unpacked read parameters carry noalias readonly directly on the element pointer.
+    if frame.slots[a.buf_root.to_u64()] is .SsaSlice || frame.slots[b.buf_root.to_u64()] is .SsaSlice {
+        return true
+    }
     let .Ptr(na) = frame.slots[a.buf_root.to_u64()] else { return false }
     let .Ptr(nb) = frame.slots[b.buf_root.to_u64()] else { return false }
     na.len() > 0 && nb.len() > 0 && na != nb
@@ -1094,7 +1098,7 @@ priv fn buf_elem_tail_ty(
 
 /// Walks backward from `preheader` across single-predecessor blocks outside `body` (stopping at
 /// any merge, cycle, `SLICE_PREHEADER_MAX_BLOCKS`, or `SLICE_CHAIN_MAX_STEPS`), returning the
-/// execution-order [[SliceChain]] only when it fits `scan_rem` and holds a writable `BufSlice`.
+/// execution-order [[SliceChain]] only when it fits `scan_rem` and a writable slice is possible.
 priv fn collect_slice_chain(
     f: BirFunction, ops: Vec<BirOp>, env: SliceNoaliasEnv, body: buf<bool>,
     preheader: u64, mut scan_rem: u64,
@@ -1120,7 +1124,7 @@ priv fn collect_slice_chain(
     if rev.is_empty() || !slice_charge(mut scan_rem, total + 1) { return .None }
     let spans: Vec<SliceChainSpan> = Vec.with_capacity(rev.len())
     let steps: Vec<SliceChainStep> = Vec.with_capacity(total)
-    let has_writable = false
+    let has_writable = env.has_mut_slice_param
     for k in 0..rev.len() {
         let b = rev[rev.len() - 1 - k]
         let base = env.start.get(b)
@@ -1176,6 +1180,40 @@ priv fn resolve_chain_buf_slice(
     .None
 }
 
+/// The ABI's exclusive pointer names the header, not its backing storage. Blood's
+/// call checker also treats the element path of a mut slice as a write
+/// (mut_formal_handle_step). Keep that proof only for unchanged headers.
+priv fn slice_param_origin(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, slot: u32, mut scan_rem: u64,
+) -> Option<SliceOrigin> {
+    let su = slot.to_u64()
+    let sl = c.f.slots[su]
+    if c.f.export_name is .Some || sl.guarded || !(sl.ownership is .Ordinary)
+        || !(slot_homes[su] is .Own) || sl.ty.to_u64() >= m.types.len() { return .None }
+    let .Slice(elem) = m.types[sl.ty.to_u64()] else { return .None }
+    let pi = env.param_of.get(su)
+    if pi >= c.abi.params.len() || !tri_plain_value_ty(m, mut abi, elem, 0)
+        || type_size_align(m, mut abi, elem).size == 0 || inline_interior_mut_in(m, mut abi, elem) { return .None }
+    let access: LoopBufAccess = match (sl.kind, c.abi.params[pi], frame.slots[su]) {
+        (.ParamInout, .RefPtr { access: .ExclusiveMut, via: .Place, .. }, .Ptr) => {
+            if !slice_charge(mut scan_rem, ops.len() * 2)
+                || !idiom_slot_never_escapes(c.f, ops, slot) { return .None }
+            for op in ops {
+                if op is .StorePlace { place, .. } && place.root == slot
+                    && (place.projections.is_empty() || !(place.projections[0] is .Index)) { return .None }
+            }
+            .Writable
+        }
+        (.ParamBorrow, .UnpackedSlice { access: .Read, .. }, .SsaSlice) => .ReadOnly
+        _ => return .None
+    }
+    .Some(SliceOrigin {
+        slice_slot: slot, buf_root: slot, fields: [], elem_ty: elem, access,
+        root_kind: if access is .Writable { .Exclusive } else { .SharedRead },
+    })
+}
+
 /// Finds the last `SliceOrigin` stored into `slot` along `chain`, failing closed if `slot` is
 /// overwritten or non-plainly touched after that store, or if `scan_rem` runs out.
 priv fn find_slice_origin_in_chain(
@@ -1183,6 +1221,9 @@ priv fn find_slice_origin_in_chain(
     slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
     header: u64, slot: u32, mut scan_rem: u64,
 ) -> Option<SliceOrigin> {
+    if c.f.slots[slot.to_u64()].kind is .ParamInout | .ParamBorrow {
+        return slice_param_origin(c, m, mut abi, ops, frame, slot_homes, env, slot, mut scan_rem)
+    }
     let slot_elem = local_slice_slot_elem(c, m, frame, slot_homes, slot)?
     let f = c.f
     let writes: Vec<u32> = []
@@ -1211,7 +1252,7 @@ priv fn find_slice_origin_in_chain(
             if got_elem != elem_ty { return .None }
             return .Some(SliceOrigin {
                 slice_slot: slot, buf_root: buf_place.root, root_kind, fields,
-                elem_ty, access, slice_pos, store_pos: idx,
+                elem_ty, access, init: .Some((slice_pos, idx)),
             })
         }
         tri_push_inst_writes(inst, op, mut writes)
@@ -1286,11 +1327,13 @@ priv fn verify_slice_chain_tail(
     let selected = std.buf.filled<bool>(nsteps, false)
     let first_pos = nsteps
     for orig in origins {
-        if orig.slice_pos < first_pos { first_pos = orig.slice_pos }
-        selected.set(orig.slice_pos, true)
-        selected.set(orig.store_pos, true)
+        let .Some((slice_pos, store_pos)) = orig.init else { continue }
+        if slice_pos < first_pos { first_pos = slice_pos }
+        selected.set(slice_pos, true)
+        selected.set(store_pos, true)
     }
-    if first_pos >= nsteps || !slice_charge(mut scan_rem, nsteps - first_pos) { return false }
+    if first_pos == nsteps { return true }
+    if !slice_charge(mut scan_rem, nsteps - first_pos) { return false }
     let first_ci = chain.steps[first_pos].chain_idx
     for ci in (first_ci + 1)..chain.spans.len() {
         if !slice_entry_kills_clean(c, m, mut abi, chain.spans[ci].block) { return false }
@@ -1391,7 +1434,7 @@ priv fn intern_slice_origin(
 }
 
 /// Validates one loop-body `LoadPlace` or `StorePlace`, recording a [[SliceLoopUse]] when it is a
-/// non-ZST scalar (`!uses_reg_cell`) element access on a resolved local `Slice` slot.
+/// non-ZST scalar (`!uses_reg_cell`) element access on a resolved `Slice` slot.
 priv fn record_slice_body_access(
     c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
     slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
@@ -1401,8 +1444,10 @@ priv fn record_slice_body_access(
     let f = c.f
     let ru = reg.to_u64()
     if ru >= f.reg_types.len() { return false }
-    if place.projections.is_empty()
-        || local_slice_slot_elem(c, m, frame, slot_homes, place.root) is .None {
+    let su = place.root.to_u64()
+    if su >= f.slots.len() { return false }
+    let ty = f.slots[su].ty.to_u64()
+    if ty >= m.types.len() || !(m.types[ty] is .Slice) {
         return slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, own, reg, access)
     }
     let .Some(oi) = intern_slice_origin(
@@ -1602,7 +1647,16 @@ priv fn plan_triangular_noalias(
     if edges.len() == 0 { return empty }
     let slice_eligible = !c.recoverable_handles && c.ownership.slots.len() == ns
     if !slice_eligible { return empty }
-    let has_writable_slice = false
+    let has_mut_slice_param = false
+    if f.export_name is .None {
+        for sl in f.slots {
+            if sl.kind is .ParamInout && sl.ty.to_u64() < m.types.len() && m.types[sl.ty.to_u64()] is .Slice {
+                has_mut_slice_param = true
+                break
+            }
+        }
+    }
+    let has_writable_slice = has_mut_slice_param
     let has_buf_write = false
     let has_raw_parts = false
     let has_raw_mem = false
@@ -1697,7 +1751,7 @@ priv fn plan_triangular_noalias(
 
     let slice_env = SliceNoaliasEnv {
         start, def_flat, pred_off, pred_from, plain_locals, plain_params,
-        param_of: idiom_slot_param_index(f),
+        param_of: idiom_slot_param_index(f), has_mut_slice_param,
     }
     append_loop_noalias(
         c, m, ops, frame, slot_homes, slice_env, passes, cow_hoists, loop_idioms, cands, bodies,

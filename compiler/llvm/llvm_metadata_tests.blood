@@ -5798,3 +5798,85 @@ test "disjoint BufSlice scoped noalias fails closed on aliasing or unsafe shapes
     c_root.abi.params[1] = .Coerced
     assert classify_slice_buf_root(c_root, frame_root, slot_homes, param_of, 1, 1, .Writable) is .Some(.Exclusive)
 }
+
+@derive(Copy)
+priv enum SliceParamCase { TwoWriters, Mixed, Single, Readers, Interior, Call, Export }
+
+priv fn slice_param_unit(id: u64, case: SliceParamCase) -> UnitInput fails { InvalidBir, Malformed, BodyGap } {
+    let shape: SliceNoaliasCase = if case is .Call { .CallInLoop } else { .AddPrefix }
+    let m = slice_noalias_module(id, shape)
+    m.structs[2].interior_mut = case is .Interior
+    if case is .Export { m.structs[2].repr = .C { nopad: false } }
+    let params: Vec<BirParam> = []
+    let slots: Vec<BirSlot> = []
+    let count: u32 = if case is .Single { 1 } else { 2 }
+    for i in 0u32..count {
+        let read = case is .Readers || (i == 1 && case is .Mixed)
+        params.push(BirParam { name: "s$i", slot: i, ty: 11, convention: if read { .Read } else { .Inout } })
+        slots.push(BirSlot { id: i, name: "s$i", ty: 11, kind: if read { .ParamBorrow } else { .ParamInout } })
+    }
+    slots.push(BirSlot { id: count, name: "i", ty: 1, kind: .Local })
+    let a = BirPlace { root: 0, projections: [.Index { index: 4, elem_ty: 8, bounds: .Checked }, .Field { field_idx: 0, field_ty: 1 }] }
+    let b = a.clone()
+    b.root = count - 1
+    let body: Vec<BirInst> = [
+        quiet_inst(.LoadPlace { dst: 4, place: nf_place(count) }),
+        quiet_inst(.LoadPlace { dst: 5, place: a.clone() }),
+        quiet_inst(.LoadPlace { dst: 6, place: b.clone() }),
+    ]
+    if !(case is .Readers) { body.push(quiet_inst(.StorePlace { place: a, src: 6 })) }
+    if !(case is .Readers | .Mixed) { body.push(quiet_inst(.StorePlace { place: b, src: 5 })) }
+    let regs: Vec<u32> = [1, 1, 1, 3, 1, 1, 1, 1, 1, 0]
+    if case is .Call {
+        let r = nf_reg(mut regs, 0)
+        body.push(quiet_inst(.Call { dst: r, callee: 5, args: [] }))
+    }
+    body.push(quiet_inst(.Const { dst: 7, value: .Scalar { scalar: .U64, bits: 1 } }))
+    body.push(quiet_inst(.Binary { dst: 8, operand_ty: 1, op: .IntAddWrap, lhs: 4, rhs: 7 }))
+    body.push(quiet_inst(.StorePlace { place: nf_place(count), src: 8 }))
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .Some(.Wrap),
+        params, return_type: 0, slots, reg_types: regs,
+        blocks: [
+            BirBlock { id: 0, label: "entry", insts: [
+                quiet_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+                quiet_inst(.StorePlace { place: nf_place(count), src: 0 }),
+            ], term: .Jump(1), loop_origin: .None },
+            BirBlock { id: 1, label: "header", insts: [
+                quiet_inst(.LoadPlace { dst: 1, place: nf_place(count) }),
+                quiet_inst(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 32 } }),
+                quiet_inst(.Binary { dst: 3, operand_ty: 1, op: .Lt, lhs: 1, rhs: 2 }),
+            ], term: .Branch { cond: 3, then_bb: 2, else_bb: 3, weights: .None }, loop_origin: .None },
+            BirBlock { id: 2, label: "body", insts: body, term: .Jump(1), loop_origin: .None },
+            BirBlock { id: 3, label: "exit", insts: [quiet_inst(.Const { dst: 9, value: .Unit })], term: .Return { value: 9, origin: .None }, loop_origin: .None },
+        ],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    if case is .Export { f.export_name = .Some("slice_entry") }
+    attach_slice_test_ownership(mut f)
+    slice_noalias_finish(move m, move f, shape)?
+}
+
+test "slice parameters scope distinct writers and unpacked reads without BufSlice" {
+    for case in [SliceParamCase.TwoWriters, SliceParamCase.Mixed] {
+        let u = slice_param_unit(0x7800, case)?
+        let emitted = emit_fn_unit_at(u, 0)?
+        let ir = emitted.ir
+        assert ir.contains("call void @llvm.experimental.noalias.scope.decl")
+        assert count_ir_lines_with(ir, "load i64, ptr ", "!alias.scope !5, !noalias !6") == 1
+        assert count_ir_lines_with(ir, "load i64, ptr ", "!alias.scope !6, !noalias !5") == 1
+        assert count_ir_lines_with(ir, "store i64 ", "!alias.scope !5, !noalias !6") == 1
+        let stores: u64 = if case is .Mixed { 0 } else { 1 }
+        assert count_ir_lines_with(ir, "store i64 ", "!alias.scope !6, !noalias !5") == stores
+        assert count_ir_lines_with(ir, "load ptr, ptr ", "!alias.scope") == 0
+    }
+}
+
+test "slice parameters reject single origins, readers, interior mutation, calls and exports" {
+    for case in [SliceParamCase.Single, SliceParamCase.Readers, SliceParamCase.Interior, SliceParamCase.Call, SliceParamCase.Export] {
+        let u = slice_param_unit(0x7810, case)?
+        let emitted = emit_fn_unit_at(u, 0)?
+        assert !emitted.ir.contains("!alias.scope")
+        assert !emitted.ir.contains("noalias.scope.decl")
+    }
+}
