@@ -3021,3 +3021,46 @@ test "readonly non-sret signatures cap dereferenceable below 64 bytes" {
     assert render_call_param(ro_63, .NoAlias) == "ptr noalias nonnull readonly align 1"
     assert render_call_param(ro_64, .NoAlias) == "ptr noalias nonnull readonly align 8"
 }
+
+test "mut slice: readonly header only on definitions with element stores or same-position recursion" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(1), tcallee(2)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.I64), BirTypeNode.Slice { elem: 1 }, ty_scalar(BirScalar.U64)]
+    let a = BirPlace { root: 0, projections: [] }
+    let b = BirPlace { root: 1, projections: [] }
+    let aa = BirCallArg.ByPlace { place: a.clone(), convention: .Inout }
+    let bb = BirCallArg.ByPlace { place: b, convention: .Inout }
+    let store = BirOp.StorePlace { place: BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 1, bounds: .Proved }] }, src: 1 }
+    let fill = ir_probe_fn(0, [BirParam { name: "a", slot: 0, ty: 2, convention: .Inout }],
+        [BirSlot { id: 0, name: "a", ty: 2, kind: .ParamInout }], 0, [3, 1, 0], [ir_probe_inst(store)], 2)
+    let quick = fill.clone()
+    quick.blocks[0].insts.push(ir_probe_inst(.Call { dst: 2, callee: 0, args: [aa.clone()] }))
+    for f in [fill.clone(), quick] {
+        let memo = emit_memo(m)
+        let abi = for_function(m, mut memo.abi, f)
+        assert abi.params[0] is .RefPtr { access: .ExclusiveMut, .. }
+        assert render_abi_params(abi, .Definition, "")[0].starts_with("ptr noalias nonnull readonly ")
+        assert !render_abi_params(abi, .Omitted, "")[0].contains("readonly")
+        assert !render_call_param(abi.params[0], .NoAlias).contains("readonly")
+        let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+        let seen: Vec<u32> = []
+        assert op_memory_class(m, mut memo, f, abi, own, .Checked, .Off, store, Option.None, mut seen) is .Impure
+    }
+    let rejected: Vec<BirOp> = [
+        .StorePlace { place: a.clone(), src: 3 },
+        .Call { dst: 2, callee: 1, args: [aa.clone()] },
+        .Call { dst: 2, callee: 0, args: [bb, aa.clone()] },
+        .MakeStackFn { dst: 2, code: 1, captures: [aa] },
+        .DropSlot { slot: 0 },
+    ]
+    for op in rejected {
+        let f = fill.clone()
+        f.params.push(BirParam { name: "b", slot: 1, ty: 2, convention: .Inout })
+        f.slots.push(BirSlot { id: 1, name: "b", ty: 2, kind: .ParamInout })
+        f.reg_types.push(2)
+        f.blocks[0].insts.push(ir_probe_inst(op))
+        let memo = emit_memo(m)
+        let abi = for_function(m, mut memo.abi, f)
+        assert !render_abi_params(abi, .Definition, "")[0].contains("readonly")
+    }
+}

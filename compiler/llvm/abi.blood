@@ -1024,7 +1024,13 @@ priv fn render_abi_params_at(abi: FnAbi, names: AbiNames, site: AbiSite, sret_ty
         }
         let len = match names { .Omitted => "", .Definition => "%arg_${i}_len" }
         let esc: PtrEscape = match site { .Signature => escape_at(abi, i), .Call => .May }
-        render_param_abi(mut args, pa, site, esc, value, len)
+        // Only the definition can promise this. Keep the ABI writable for calls and effects.
+        if site is .Signature && names is .Definition
+            && pa is .RefPtr { align, size, readonly_header: true, .. } {
+            args.push(render_operand(ref_ptr_attrs(align, .Read, ptr_alias_of(pa), size, esc, site), value))
+        } else {
+            render_param_abi(mut args, pa, site, esc, value, len)
+        }
     }
     if abi.caller_site {
         match names {

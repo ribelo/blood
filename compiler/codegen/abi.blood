@@ -241,7 +241,7 @@ pub enum ParamAbi {
     /// of an 8-aligned record is `align 1`, and a field projection never raises it. `size`
     /// is the pointee's layout size, which a signature may promise as `dereferenceable`; `0` promises
     /// nothing.
-    RefPtr { align: u64, access: RefAccess, via: RefVia = RefVia.Place, size: u64 = 0 }
+    RefPtr { align: u64, access: RefAccess, via: RefVia = RefVia.Place, readonly_header: bool = false, size: u64 = 0 }
 }
 
 /// Whether a pointer parameter may promise `nocapture`, which says the callee does not let the
@@ -1385,10 +1385,41 @@ pub fn for_signature(m: BirModule, mut memo: AbiMemo, param_tys: Vec<(u32, Param
 pub fn for_function(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> FnAbi {
     let ret: RetAbi = return_abi(m, mut memo, f.return_type)
     let params: Vec<ParamAbi> = Vec.with_capacity(f.params.len())
-    for p in f.params { params.push(param_abi(m, mut memo, p.ty, p.convention)) }
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let pa = param_abi(m, mut memo, p.ty, p.convention)
+        if pa is .RefPtr { align, size, access: .ExclusiveMut, via: .Place, .. }
+            && p.convention is .Inout && m.types[p.ty.to_u64()] is .Slice
+            && slice_header_readonly(f, i) {
+            params.push(.RefPtr { align, size, access: .ExclusiveMut, readonly_header: true })
+        } else { params.push(pa) }
+    }
     let escape = param_escapes(m, mut memo, f, params)
     let caller_site = checks_requires(f)
     FnAbi { ret, params, caller_site, escape }
+}
+
+
+/// An index loads the data pointer: stores through it are not writes through the header.
+/// Only a direct recursive edge at the same position shares this proof. Reject all other
+/// whole-place uses except known reads, including lends, captures and bare-slot moves.
+priv fn slice_header_readonly(f: BirFunction, index: u64) -> bool {
+    if fn_is_signature_stub(f) { return false }
+    let slot = f.params[index].slot
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .LoadPlace | .SliceLen | .CheckBounds { continue }
+            if inst.op is .Call { callee, args, .. } && callee == f.def {
+                for i in 0..args.len() {
+                    if i != index && args[i] is .ByPlace { place, .. } && place.root == slot && place.projections.is_empty() { return false }
+                }
+                continue
+            }
+            if any_op_bare_slot(inst.op, |id| id == slot) { return false }
+            if any_op_place(inst.op, |place, _| place.root == slot && place.projections.is_empty()) { return false }
+        }
+    }
+    true
 }
 
 priv fn param_uses_escape(pa: ParamAbi) -> bool {
